@@ -149,6 +149,8 @@ Read in XDM 9's source (`xdm-core/.../web/http/`), then either copied, changed, 
 | fsync every 8 MiB (`FLUSH_EVERY`) | fsync every 256 MiB | **modifikasi** — their cadence targets FAT32 preallocation; our sidecar only records fsynced bytes, so a crash costs at most one sync interval |
 | fixed `maxSegments` (default 8) | AIMD on measured throughput, 429-aware | **modifikasi** — a fixed number is wrong for half the internet |
 | one connection per chunk, reusing the finished connection for the next chunk | a worker keeps its `Conn` across claims; `Response::into_conn` hands it back only when the body was read to the last byte and the server did not say `close` | **tiru** — this was the one place XDM was ahead. Measured on cdn.kernel.org: a one-byte range request costs 66.5 ms on a fresh connection and 19.0 ms on a reused one, so each skipped handshake is worth ~47 ms |
+| 256 KiB `ByteArrayOutputStream`/`ByteBuffer` per chunk, allocated per read | one pooled buffer per chunk, handed to the writer with an explicit length and returned | **modifikasi** — see `docs/audit.md`; the allocation was two thirds of our user-space CPU |
+| `HttpDownloader` has no proxy path (relies on a JVM-wide proxy selector) | `--proxy`: `CONNECT` for TLS, absolute-form for plain HTTP, `Proxy-Authorization` from the URL | **modifikasi** |
 | `startChunks()` starts exactly `maxChunk` chunks and lets the rest wait as `Ready` | pre-split into `connections × 4` segments, which are a queue rather than more parallelism | **modifikasi** — without a queue each worker uses its connection once and the reuse code never runs; with it, a 134 MiB download goes from ~0 to 24 reused requests, and 5-run medians went from 21.4 to 23.6 MiB/s (+10%, noisy CDN) |
 
 The endgame is the interesting one. XDM cannot split below 256 KiB, so its last few hundred
@@ -172,12 +174,23 @@ inflate it.
 
 ## 13. Where the next wins are
 
-1. `io_uring` writer with registered buffers and multishot reads: worth measuring above ~5 Gbit/s;
-   Linux-only, which is now the only platform this targets.
-2. `kTLS` + `splice`: genuinely zero-copy receive for HTTPS, at the cost of kernel/cipher
-   compatibility and a pipe in the middle.
+1. `kTLS` + `splice`: the only remaining structural win. The audit measured 1.94 s of *system* time
+   per GiB on loopback — two kernel copies, of which `splice` from a kTLS socket removes one. It is
+   also the change that deletes the read loop and the writer channel along with it, at the cost of a
+   pipe, kernel cipher negotiation, and Linux-only support (already true).
+2. `io_uring`: **behind #1, not instead of it.** 128 `pwritev` calls per GiB is not a bottleneck, and
+   fewer syscalls for a copy that should not exist is not the win. Revisit only when a 10 Gbit/s link
+   is available to measure on.
 3. Pre-open the next segment's connection while the current one is streaming: with keep-alive the
-   setup cost is now only paid once per connection, but the *first* request on each still waits for
-   a TCP+TLS handshake before any bytes can flow.
+   setup cost is paid once per connection, but the *first* request on each still waits for a
+   TCP+TLS handshake before any bytes flow.
 4. HLS/DASH: the same scheduler over a segment list instead of byte ranges.
-5. HTTP `CONNECT` proxy support: the remaining common network requirement after auth headers.
+5. HTTP/2 for servers that cap *streams* rather than connections (rare, and it needs its own
+   experiment: h2 multiplexing shares one congestion window, which is why we avoid it by default).
+
+## 14. Audit results in one line
+
+Recycling the read buffers and removing the two mutexes from the read loop took user-space CPU per
+GiB from 0.39 s to 0.03 s and page faults from 44 000 to 8 400; everything else that looked like a
+candidate was measured and left alone. Full detail, including what remains and why:
+[`audit.md`](audit.md).

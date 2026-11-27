@@ -1,47 +1,50 @@
-//! Throughput measurement: a per-item EWMA and a windowed global meter.
+//! Throughput measurement: a per-segment EWMA and a windowed global meter.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-/// Exponentially weighted moving average of bytes per second.
+/// Exponentially weighted moving average of bytes per second, in one atomic.
 ///
 /// Used by the hedger to decide whether one segment is being served more slowly than the others:
 /// comparing EWMAs of equal age is fair, comparing raw byte counts is not.
-#[derive(Debug, Clone)]
-pub struct Ewma {
-    alpha: f64,
-    value: f64,
-    primed: bool,
-}
+///
+/// Only the segment's own reader writes the value and only the supervisor reads it, so the update is
+/// a plain read-modify-write with a compare-exchange retry rather than a mutex: the hedger runs while
+/// the reader is in its hot loop, and a lock there is a lock in the read path. `0.0` doubles as
+/// "never measured", which is why a sample of zero is never recorded.
+#[derive(Debug, Default)]
+pub struct Rate(AtomicU64);
 
-impl Ewma {
-    pub fn new(alpha: f64) -> Self {
-        Self { alpha, value: 0.0, primed: false }
+impl Rate {
+    pub const ALPHA: f64 = 0.35;
+
+    pub fn new() -> Self {
+        Self(AtomicU64::new(0.0f64.to_bits()))
     }
 
     /// Feeds a new instantaneous rate (bytes/sec).
-    pub fn update(&mut self, sample: f64) {
-        if !self.primed {
-            self.value = sample;
-            self.primed = true;
-        } else {
-            self.value += self.alpha * (sample - self.value);
+    pub fn note(&self, sample: f64) {
+        if !sample.is_finite() || sample <= 0.0 {
+            return;
+        }
+        let mut bits = self.0.load(Ordering::Relaxed);
+        loop {
+            let old = f64::from_bits(bits);
+            let new = if old > 0.0 { old + Self::ALPHA * (sample - old) } else { sample };
+            match self.0.compare_exchange_weak(bits, new.to_bits(), Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(observed) => bits = observed,
+            }
         }
     }
 
-    pub fn value(&self) -> f64 {
-        self.value
+    pub fn get(&self) -> f64 {
+        f64::from_bits(self.0.load(Ordering::Relaxed))
     }
 
-    pub fn reset(&mut self) {
-        self.value = 0.0;
-        self.primed = false;
-    }
-}
-
-impl Default for Ewma {
-    fn default() -> Self {
-        Self::new(0.3)
+    pub fn reset(&self) {
+        self.0.store(0.0f64.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -93,13 +96,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ewma_converges() {
-        let mut e = Ewma::new(0.5);
-        e.update(0.0);
+    fn rate_converges() {
+        let r = Rate::new();
+        r.note(0.0);
+        assert_eq!(r.get(), 0.0, "a zero sample must not prime the average");
         for _ in 0..40 {
-            e.update(100.0);
+            r.note(100.0);
         }
-        assert!((e.value() - 100.0).abs() < 1.0, "got {}", e.value());
+        assert!((r.get() - 100.0).abs() < 1.0, "got {}", r.get());
+        r.reset();
+        assert_eq!(r.get(), 0.0);
     }
 
     #[test]

@@ -17,6 +17,9 @@ pub enum Error {
     #[error("tls: {0}")]
     Tls(String),
 
+    #[error("proxy: {0}")]
+    Proxy(String),
+
     #[error("protocol: {0}")]
     Protocol(String),
 

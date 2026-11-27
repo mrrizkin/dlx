@@ -7,6 +7,7 @@
 //! congestion window, which is the opposite of what a segmented download wants.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,7 +27,7 @@ const MAX_HEAD: usize = 64 * 1024;
 /// Connection-level tracing, off unless `DLX_TRACE` is set.
 macro_rules! trace {
     ($($t:tt)*) => {
-        if std::env::var_os("DLX_TRACE").is_some() {
+        if crate::trace_enabled() {
             eprintln!("[http] {}", format!($($t)*));
         }
     };
@@ -47,6 +48,56 @@ pub struct ClientConfig {
     pub happy_eyeballs_step: Duration,
     /// Carry requests on one connection instead of opening one per request. Off only for comparison.
     pub keep_alive: bool,
+    /// Send every connection through an HTTP proxy.
+    pub proxy: Option<Proxy>,
+}
+
+/// An HTTP proxy, as in `http://user:pass@proxy:3128`.
+///
+/// TLS targets are reached with `CONNECT`, which turns the proxy connection into a byte pipe and
+/// leaves the end-to-end TLS session intact. Plain `http://` targets are sent as absolute-form
+/// requests instead, which is what proxies expect and what saves the tunnel round trip.
+#[derive(Clone, Debug)]
+pub struct Proxy {
+    pub host: String,
+    pub port: u16,
+    /// Ready-made `Proxy-Authorization` value, when the URL carried credentials.
+    pub auth: Option<String>,
+}
+
+impl Proxy {
+    pub fn parse(raw: &str) -> Result<Self> {
+        let raw = raw.trim();
+        let with_scheme;
+        let raw = if raw.contains("://") {
+            raw
+        } else {
+            with_scheme = format!("http://{raw}");
+            &with_scheme
+        };
+        let url = Url::parse(raw)?;
+        if url.scheme() != "http" {
+            return Err(Error::Proxy(format!(
+                "only http:// proxies are supported, not {}:// (a CONNECT tunnel needs one)",
+                url.scheme()
+            )));
+        }
+        let host = url
+            .host_str()
+            .ok_or_else(|| Error::Proxy("proxy url has no host".into()))?
+            .to_string();
+        let port = url.port_or_known_default().unwrap_or(80);
+        let auth = match (url.username(), url.password()) {
+            ("", _) => None,
+            (user, Some(pass)) => Some(format!("Basic {}", base64(format!("{user}:{pass}").as_bytes()))),
+            (user, None) => Some(format!("Basic {}", base64(format!("{user}:").as_bytes()))),
+        };
+        Ok(Self { host, port, auth })
+    }
+
+    fn origin(&self) -> String {
+        format!("{}:{}", self.host, self.port)
+    }
 }
 
 impl Default for ClientConfig {
@@ -60,6 +111,7 @@ impl Default for ClientConfig {
             extra_headers: Vec::new(),
             happy_eyeballs_step: Duration::from_millis(250),
             keep_alive: true,
+            proxy: None,
         }
     }
 }
@@ -84,15 +136,17 @@ impl Response {
     /// Takes the connection back, if this response left it in a state that can carry another
     /// request. Callers keep it and skip the next connect + handshake entirely.
     pub fn into_conn(self) -> Option<Conn> {
-        let Response { body, .. } = self;
-        let Body { conn, pending, pending_pos, remaining, reusable, .. } = body;
+        let mut body = self.body;
         // Nothing left unread, nothing extra buffered (a server that overruns Content-Length would
         // otherwise have its surplus read as the next response's status line), and the server did
         // not ask us to close.
-        if !reusable || remaining != Some(0) || pending_pos != pending.len() {
+        if !body.reusable || body.remaining != Some(0) || body.pending_pos != body.pending.len() {
             return None;
         }
-        conn
+        let mut conn = body.conn.take()?;
+        // The head buffer goes back with the connection, so the next request allocates nothing.
+        conn.head = std::mem::take(&mut body.pending);
+        Some(conn)
     }
 
     /// Total size of the resource, from `Content-Range` (206) or `Content-Length` (200).
@@ -172,8 +226,12 @@ pub struct Conn {
     host: String,
     port: u16,
     tls: bool,
+    /// Requests to this connection's socket go to a proxy and must be absolute-form.
+    proxied: bool,
     read_timeout: Duration,
     served: u32,
+    /// Reused read buffer for response heads.
+    head: Vec<u8>,
 }
 
 impl Conn {
@@ -190,52 +248,60 @@ impl Conn {
             return Err(Error::Protocol(format!("connection is for {}:{}, not {host}:{port}", self.host, self.port)));
         }
 
-        let mut path = url.path().to_string();
-        if path.is_empty() {
-            path.push('/');
-        }
-        if let Some(q) = url.query() {
-            path.push('?');
-            path.push_str(q);
-        }
+        // A proxy that is not tunnelling expects the whole URL as the request target.
+        let target = if self.proxied {
+            url.as_str().to_string()
+        } else {
+            let mut path = url.path().to_string();
+            if path.is_empty() {
+                path.push('/');
+            }
+            if let Some(q) = url.query() {
+                path.push('?');
+                path.push_str(q);
+            }
+            path
+        };
 
+        // `write!` into one String: `format!` per header line would be six allocations per request.
         let mut req = String::with_capacity(512);
-        req.push_str(&format!("GET {path} HTTP/1.1\r\n"));
-        req.push_str(&format!("Host: {}\r\n", self.host));
-        req.push_str(&format!("User-Agent: {}\r\n", cfg.user_agent));
-        req.push_str("Accept: */*\r\n");
-        req.push_str("Accept-Encoding: identity\r\n");
+        let _ = write!(req, "GET {target} HTTP/1.1\r\nHost: {}\r\n", self.host);
+        let _ = write!(req, "User-Agent: {}\r\n", cfg.user_agent);
+        req.push_str("Accept: */*\r\nAccept-Encoding: identity\r\n");
         // We keep it: that is the whole point of this type. The server may still answer `close`.
-        let keep = if cfg.keep_alive { "keep-alive" } else { "close" };
-        req.push_str(&format!("Connection: {keep}\r\n"));
+        req.push_str(if cfg.keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" });
         if let Some((start, end)) = range {
-            req.push_str(&format!("Range: bytes={start}-{end}\r\n"));
+            let _ = write!(req, "Range: bytes={start}-{end}\r\n");
         }
         for (name, value) in &cfg.extra_headers {
-            match name.to_ascii_lowercase().as_str() {
-                // We own these: letting them be overridden would corrupt the transfer.
-                "host" | "range" | "connection" | "content-length" | "accept-encoding" => continue,
-                _ => req.push_str(&format!("{name}: {value}\r\n")),
+            // We own these: letting them be overridden would corrupt the transfer.
+            const RESERVED: [&str; 5] = ["host", "range", "connection", "content-length", "accept-encoding"];
+            if RESERVED.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+                continue;
             }
+            let _ = write!(req, "{name}: {value}\r\n");
         }
         req.push_str("\r\n");
 
-        trace!("request {path} on connection #{}", self.served + 1);
+        trace!("request {target} on connection #{}", self.served + 1);
         self.io.write_all(req.as_bytes()).await?;
         self.io.flush().await?;
         self.served += 1;
 
-        // Read the head, then hand the rest (usually the first body bytes) to the Body.
-        let mut buf = Vec::with_capacity(16 * 1024);
+        // Read the head, then hand the rest (usually the first body bytes) to the Body. The buffer
+        // is the connection's own, returned by the previous response, so this allocates nothing.
+        let mut buf = std::mem::take(&mut self.head);
+        buf.clear();
         let head_end = loop {
-            let mut chunk = [0u8; 16 * 1024];
-            let n = tokio::time::timeout(self.read_timeout, self.io.read(&mut chunk))
+            let start = buf.len();
+            buf.resize(start + 16 * 1024, 0);
+            let n = tokio::time::timeout(self.read_timeout, self.io.read(&mut buf[start..]))
                 .await
                 .map_err(|_| Error::Protocol("timeout while reading response head".into()))??;
+            buf.truncate(start + n);
             if n == 0 {
                 return Err(Error::Protocol("connection closed before response head".into()));
             }
-            buf.extend_from_slice(&chunk[..n]);
             if let Some(pos) = find_head_end(&buf) {
                 break pos;
             }
@@ -279,8 +345,10 @@ impl Conn {
             body: Body {
                 conn: Some(self),
                 reusable,
-                pending: buf[consumed..].to_vec(),
-                pending_pos: 0,
+                // Not `buf[consumed..].to_vec()`: the bytes after the head are already in place, so
+                // the body starts reading at an offset instead of copying them out.
+                pending: buf,
+                pending_pos: consumed,
                 remaining,
                 read_timeout: cfg.read_timeout,
             },
@@ -425,22 +493,37 @@ impl Client {
         let tls = url.scheme() == "https";
         let port = url.port_or_known_default().unwrap_or(if tls { 443 } else { 80 });
 
-        trace!("connecting {host}:{port} tls={tls}");
-        let tcp = self.connect(&host, port, addr).await?;
-        trace!("tcp up, tls handshake");
+        let (dial_host, dial_port) = match &self.cfg.proxy {
+            Some(p) => (p.host.clone(), p.port),
+            None => (host.clone(), port),
+        };
+        trace!("connecting {dial_host}:{dial_port} tls={tls}");
+        // A pinned address belongs to the origin; it means nothing for a proxy connection.
+        let pinned = if self.cfg.proxy.is_some() { None } else { addr };
+        let tcp = self.connect(&dial_host, dial_port, pinned).await?;
+        let mut io: Box<dyn AsyncStream> = Box::new(tcp);
+        let proxied = self.cfg.proxy.is_some();
+        if let Some(proxy) = &self.cfg.proxy {
+            if tls {
+                // End-to-end TLS survives a CONNECT tunnel; a plain-HTTP target is sent as an
+                // absolute-form request instead, so it needs no tunnel at all.
+                io = tunnel(io, proxy, &host, port, self.cfg.read_timeout).await?;
+            }
+            trace!("proxying via {}", proxy.origin());
+        }
         let io: Box<dyn AsyncStream> = if tls {
             let name = rustls::pki_types::ServerName::try_from(host.clone())
                 .map_err(|e| Error::Tls(format!("{e}")))?;
             let tls_stream = self
                 .tls
-                .connect(name, tcp)
+                .connect(name, io)
                 .await
                 .map_err(|e| Error::Tls(format!("{host}: {e}")))?;
             Box::new(tls_stream)
         } else {
-            Box::new(tcp)
+            io
         };
-        Ok(Conn { io, host, port, tls, read_timeout: self.cfg.read_timeout, served: 0 })
+        Ok(Conn { io, host, port, tls, proxied, read_timeout: self.cfg.read_timeout, served: 0, head: Vec::new() })
     }
 
     /// Connects to the first address that answers, without waiting out a dead one.
@@ -493,6 +576,73 @@ impl Client {
     }
 }
 
+/// `CONNECT host:port` through the proxy and, on 200, keep using the stream as a raw pipe.
+async fn tunnel(
+    mut io: Box<dyn AsyncStream>,
+    proxy: &Proxy,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Box<dyn AsyncStream>> {
+    let origin = format!("{host}:{port}");
+    let mut req = String::with_capacity(160);
+    let _ = write!(req, "CONNECT {origin} HTTP/1.1\r\nHost: {origin}\r\n");
+    if let Some(auth) = &proxy.auth {
+        let _ = write!(req, "Proxy-Authorization: {auth}\r\n");
+    }
+    req.push_str("\r\n");
+    io.write_all(req.as_bytes()).await?;
+    io.flush().await?;
+
+    // Nothing else can be in flight on a fresh tunnel, so whatever follows the head is ours.
+    let mut buf = Vec::with_capacity(1024);
+    loop {
+        let start = buf.len();
+        buf.resize(start + 1024, 0);
+        let n = tokio::time::timeout(timeout, io.read(&mut buf[start..]))
+            .await
+            .map_err(|_| Error::Proxy("timeout answering CONNECT".into()))??;
+        buf.truncate(start + n);
+        if n == 0 {
+            return Err(Error::Proxy("proxy closed the connection during CONNECT".into()));
+        }
+        if find_head_end(&buf).is_some() {
+            break;
+        }
+        if buf.len() > MAX_HEAD {
+            return Err(Error::Proxy("CONNECT response head too large".into()));
+        }
+    }
+
+    let mut hdrs = [httparse::EMPTY_HEADER; 32];
+    let mut parsed = httparse::Response::new(&mut hdrs);
+    let status = match parsed.parse(&buf) {
+        Ok(httparse::Status::Complete(_)) => parsed.code.unwrap_or(0),
+        _ => return Err(Error::Proxy("bad CONNECT response".into())),
+    };
+    let reason = parsed.reason.unwrap_or("").trim().to_string();
+    match status {
+        200..=299 => Ok(io),
+        407 => Err(Error::Proxy("proxy requires authentication (407); put user:pass in the proxy url".into())),
+        other => Err(Error::Proxy(format!("CONNECT {origin} answered {other} {reason}"))),
+    }
+}
+
+/// Minimal base64, for `Proxy-Authorization: Basic`. Avoids a dependency for 20 lines.
+fn base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
 /// One blocking `connect`, so the socket options are in place before the handshake starts.
 async fn connect_one(addr: SocketAddr, rcvbuf: Option<usize>, timeout: Duration) -> io::Result<TcpStream> {
     tokio::task::spawn_blocking(move || {
@@ -511,7 +661,7 @@ async fn connect_one(addr: SocketAddr, rcvbuf: Option<usize>, timeout: Duration)
         TcpStream::from_std(std_stream)
     })
     .await
-    .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+    .map_err(io::Error::other)?
 }
 
 /// Unique addresses, preserving order.

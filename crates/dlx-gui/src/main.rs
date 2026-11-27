@@ -64,7 +64,8 @@ fn spawn_engine(cli: &Cli, connections: usize, max_connections: usize) -> Engine
         keep_alive: true,
         fan_out: false,
         force: true,
-        retries: 3,
+        retries: 12,
+        proxy: std::env::var("https_proxy").or_else(|_| std::env::var("http_proxy")).ok(),
     };
 
     let dl = {

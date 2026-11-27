@@ -23,9 +23,9 @@ use url::Url;
 
 use crate::http::{Client, ClientConfig, Conn};
 use crate::probe::Probe;
-use crate::speed::{Ewma, SpeedMeter};
+use crate::speed::{Rate, SpeedMeter};
 use crate::state::{self, SavedState, Span};
-use crate::writer::{self, Writer};
+use crate::writer::{self, BufPool, Writer};
 use crate::{probe, Error, Result};
 
 /// A segment shorter than this is not worth another connection's setup cost.
@@ -43,6 +43,8 @@ pub const ENDGAME_BYTES: u64 = 8 << 20;
 pub const ENDGAME_MIN_SPLIT: u64 = 128 << 10;
 /// Read buffer per connection.
 pub const READ_BUF: usize = 256 * 1024;
+/// Sentinel for "no hedge has this segment's tail": offsets are never this large.
+const NO_HEDGE: u64 = u64::MAX;
 
 const SNAPSHOT_EVERY: Duration = Duration::from_millis(200);
 const EPOCH: Duration = Duration::from_secs(2);
@@ -104,6 +106,10 @@ pub struct Report {
     pub attempts: u64,
     /// Requests that reused a connection instead of paying for a new one.
     pub reused: u64,
+    /// Chunk buffers taken from the recycler without allocating.
+    pub buffers_reused: u64,
+    /// Chunk buffers that had to be allocated (the pool was empty).
+    pub buffers_allocated: u64,
     pub statuses: Vec<(u16, u64)>,
     pub resumed_from: u64,
 }
@@ -141,7 +147,10 @@ pub struct Options {
     pub fan_out: bool,
     /// Overwrite an existing output file instead of refusing.
     pub force: bool,
+    /// Attempts per segment before it is given up on. Each retry backs off further.
     pub retries: u32,
+    /// Proxy URL for every connection: `http://[user:pass@]host:port`.
+    pub proxy: Option<String>,
 }
 
 impl Default for Options {
@@ -165,7 +174,8 @@ impl Default for Options {
             keep_alive: true,
             fan_out: false,
             force: false,
-            retries: 3,
+            retries: 12,
+            proxy: None,
         }
     }
 }
@@ -206,12 +216,14 @@ struct Seg {
     end: AtomicU64,
     /// Contiguous bytes from `start` already handed to the writer.
     done: AtomicU64,
-    /// `Some(offset)` once a hedge has the suffix `[offset, end)` on disk.
-    hedge_start: Mutex<Option<u64>>,
+    /// `NO_HEDGE` until a hedge has the suffix `[offset, end)` on disk. An atomic, not a mutex: it
+    /// is read once per 256 KiB chunk in the read loop, where a lock contended with the supervisor
+    /// and the hedger would cost more than the chunk itself.
+    hedge_start: AtomicU64,
     busy: AtomicBool,
     finished: AtomicBool,
     hedged: AtomicBool,
-    rate: Mutex<Ewma>,
+    rate: Rate,
     retries: AtomicU32,
     /// Milliseconds since the download started before which this segment must not be re-claimed.
     ready_at: AtomicU64,
@@ -224,11 +236,11 @@ impl Seg {
             start,
             end: AtomicU64::new(end),
             done: AtomicU64::new(0),
-            hedge_start: Mutex::new(None),
+            hedge_start: AtomicU64::new(NO_HEDGE),
             busy: AtomicBool::new(false),
             finished: AtomicBool::new(false),
             hedged: AtomicBool::new(false),
-            rate: Mutex::new(Ewma::new(0.35)),
+            rate: Rate::new(),
             retries: AtomicU32::new(0),
             ready_at: AtomicU64::new(0),
         }
@@ -238,9 +250,20 @@ impl Seg {
         self.end.load(Ordering::Relaxed)
     }
 
+    fn hedge_start(&self) -> Option<u64> {
+        match self.hedge_start.load(Ordering::Relaxed) {
+            NO_HEDGE => None,
+            offset => Some(offset),
+        }
+    }
+
+    fn set_hedge_start(&self, offset: u64) {
+        self.hedge_start.store(offset, Ordering::Relaxed);
+    }
+
     /// Where this segment currently has to be read up to (a finished hedge shortens it).
     fn eff_end(&self) -> u64 {
-        self.hedge_start.lock().unwrap().unwrap_or_else(|| self.end())
+        self.hedge_start().unwrap_or_else(|| self.end())
     }
 
     fn done(&self) -> u64 {
@@ -258,7 +281,7 @@ impl Seg {
     }
 
     fn rate(&self) -> f64 {
-        self.rate.lock().unwrap().value()
+        self.rate.get()
     }
 }
 
@@ -318,6 +341,8 @@ pub(crate) struct Shared {
     hedge_max_bytes: u64,
     max_connections: Arc<AtomicUsize>,
     max_hedges: Arc<AtomicUsize>,
+    /// Attempts a single segment gets before it is declared failed.
+    max_retries: u32,
 }
 
 impl Shared {
@@ -394,7 +419,7 @@ impl Shared {
             if frontier > seg.start {
                 spans.push(Span { start: seg.start, end: frontier });
             }
-            if let Some(h) = *seg.hedge_start.lock().unwrap() {
+            if let Some(h) = seg.hedge_start() {
                 spans.push(Span { start: h, end: seg.end() });
             }
         }
@@ -418,7 +443,7 @@ fn split_largest(sh: &Shared) -> bool {
     let segs = sh.segs.lock().unwrap();
     let victim = segs
         .iter()
-        .filter(|s| !s.hedged.load(Ordering::Relaxed) && s.hedge_start.lock().unwrap().is_none())
+        .filter(|s| !s.hedged.load(Ordering::Relaxed) && s.hedge_start().is_none())
         .filter(|s| s.remaining() >= floor * 2)
         .max_by_key(|s| s.remaining());
     let Some(victim) = victim else { return false };
@@ -439,7 +464,7 @@ fn split_largest(sh: &Shared) -> bool {
 /// Engine-level tracing, off unless `DLX_TRACE` is set.
 macro_rules! trace {
     ($($t:tt)*) => {
-        if std::env::var_os("DLX_TRACE").is_some() {
+        if crate::trace_enabled() {
             eprintln!("[dlx] {}", format!($($t)*));
         }
     };
@@ -459,6 +484,10 @@ pub async fn run(
     }
     cfg.extra_headers = opts.headers.clone();
     cfg.keep_alive = opts.keep_alive;
+    cfg.proxy = match &opts.proxy {
+        Some(url) => Some(crate::http::Proxy::parse(url)?),
+        None => None,
+    };
     let client = Arc::new(Client::new(cfg)?);
 
     emit(&progress, Snapshot {
@@ -516,6 +545,8 @@ pub async fn run(
                     retries: 0,
                     attempts: 0,
                     reused: 0,
+                    buffers_reused: 0,
+                    buffers_allocated: 0,
                     statuses: Vec::new(),
                     resumed_from,
                 };
@@ -557,7 +588,11 @@ pub async fn run(
         // Nothing is resumable: start from a clean part file so an old one cannot mix in.
         let _ = std::fs::remove_file(&part);
     }
-    let writer = Arc::new(Writer::spawn(&part, size_hint, 64, opts.sync_every)?);
+    // One pool for every connection and the writer thread: a chunk's buffer comes back instead of
+    // being allocated and freed again. Sized so the queue plus the workers can all hold one.
+    const QUEUE_LEN: usize = 64;
+    let pool = Arc::new(BufPool::new(READ_BUF, QUEUE_LEN + 64));
+    let writer = Arc::new(Writer::spawn(&part, size_hint, QUEUE_LEN, opts.sync_every, pool.clone())?);
     if resumed_from > 0 {
         writer.written.store(resumed_from, Ordering::Relaxed);
         writer.queued.store(resumed_from, Ordering::Relaxed);
@@ -565,7 +600,9 @@ pub async fn run(
     }
 
     // Only reachable addresses are worth pinning segments to.
-    let fan_out_addrs = if opts.fan_out {
+    // Fan-out pins segments to the host's distinct addresses; through a proxy every connection goes
+    // to the proxy anyway, so the pins would only misdirect them.
+    let fan_out_addrs = if opts.fan_out && opts.proxy.is_none() {
         let host = probe.url.host_str().unwrap_or_default().to_string();
         let port = probe.url.port_or_known_default().unwrap_or(443);
         let addrs = client.reachable(&host, port, Duration::from_secs(2)).await;
@@ -579,15 +616,12 @@ pub async fn run(
         Vec::new()
     };
 
-    let sh_target = handle.target.clone();
-    sh_target.store(start_conns, Ordering::Relaxed);
+    handle.target.store(start_conns, Ordering::Relaxed);
     let sh = Arc::new(Shared {
         segs: Mutex::new(Vec::new()),
         total,
         resumable,
-        target: {
-            sh_target.clone()
-        },
+        target: handle.target.clone(),
         alive: AtomicUsize::new(0),
         active: AtomicUsize::new(0),
         hedges_active: AtomicUsize::new(0),
@@ -607,6 +641,7 @@ pub async fn run(
         hedge_max_bytes: opts.hedge_max_bytes.max(1),
         max_connections: handle.max_connections.clone(),
         max_hedges: handle.hedges.clone(),
+        max_retries: opts.retries.max(1),
     });
     for (start, end) in segs {
         sh.add_seg(start, end);
@@ -726,6 +761,8 @@ pub async fn run(
         retries: sh.stats.retries.load(Ordering::Relaxed),
         attempts: sh.stats.attempts.load(Ordering::Relaxed),
         reused: client.reused(),
+        buffers_reused: pool.stats().0,
+        buffers_allocated: pool.stats().1,
         statuses: {
             sh.stats.statuses()
         },
@@ -818,7 +855,6 @@ fn spawn_worker(
 }
 
 async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: Url) {
-    let mut buf = vec![0u8; READ_BUF];
     // One connection per worker, carried across claims: a finished chunk hands its connection to the
     // next one instead of paying for a fresh TCP+TLS setup (XDM's "full reuse of finished connections").
     let mut conn: Option<Conn> = None;
@@ -841,7 +877,7 @@ async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: 
         sh.active.fetch_add(1, Ordering::Relaxed);
         let before = seg.done();
         let claimed_at = Instant::now();
-        let outcome = stream_segment(&sh, &client, &writer, &seg, &url, &mut buf, &mut conn).await;
+        let outcome = stream_segment(&sh, &client, &writer, &seg, &url, &mut conn).await;
         sh.active.fetch_sub(1, Ordering::Relaxed);
         // A short-lived segment may never reach the EWMA's sampling window, and then it would look
         // infinitely slow to the hedger. Feed it the average it actually achieved instead.
@@ -850,7 +886,7 @@ async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: 
             let moved = seg.done().saturating_sub(before) as f64;
             if elapsed > 0.002 && moved > 0.0 {
                 let sample = moved / elapsed;
-                seg.rate.lock().unwrap().update(sample);
+                seg.rate.note(sample);
                 sh.note_rate(sample);
             }
         }
@@ -869,21 +905,19 @@ async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: 
                 sh.stats.retries.fetch_add(1, Ordering::Relaxed);
                 // A temporary failure parks the span in a backoff window instead of retiring it: the
                 // bytes are still needed, and `split_largest` keeps the rest of the file moving.
-                if n > 12 {
+                if n > sh.max_retries {
                     sh.stats.note_error(why);
                     seg.finished.store(true, Ordering::Relaxed);
                     continue;
                 }
-                // Jittered exponential backoff, interruptible by a pause; `Retry-After` wins.
+                // Jittered exponential backoff; `Retry-After` wins when the server sent one. The
+                // *span* is parked, not the worker: `claim` skips it until `ready_at`, and this
+                // worker picks up the next segment in the meantime. Sleeping here would leave a
+                // connection's slot idle for up to 15 s while other segments went unclaimed.
                 let step = (n - 1).min(6);
                 let backoff = Duration::from_millis(400 * (1 << step) + (n as u64 * 137 % 300));
                 let wait = after.map(|d| d.max(backoff)).unwrap_or(backoff).min(Duration::from_secs(15));
                 seg.ready_at.store(sh.now_ms() + wait.as_millis() as u64, Ordering::Relaxed);
-                let mut cancel = sh.cancel.clone();
-                tokio::select! {
-                    _ = tokio::time::sleep(wait) => {}
-                    _ = cancel.changed() => {}
-                }
             }
             Outcome::Failed(why) => {
                 sh.stats.note_error(why);
@@ -907,9 +941,12 @@ async fn stream_segment(
     writer: &Writer,
     seg: &Seg,
     url: &Url,
-    buf: &mut [u8],
     conn: &mut Option<Conn>,
 ) -> Outcome {
+    // Borrowed from the writer's pool and handed straight to the writer, which gives it back: a
+    // 256 KiB allocation per chunk is the single most expensive thing this loop could do.
+    let pool = writer.pool();
+    let mut buf = pool.take();
     let from = seg.frontier();
     let end = seg.eff_end();
     if from >= end {
@@ -1002,9 +1039,11 @@ async fn stream_segment(
 
         let offset = seg.frontier();
         // Identical bytes may also arrive from a hedge; positional writes make that harmless.
-        if let Err(e) = writer.write(offset, buf[..n].to_vec()).await {
+        let chunk = std::mem::take(&mut buf);
+        if let Err(e) = writer.write(offset, chunk, n).await {
             break 'body Outcome::Failed(format!("disk: {e}"));
         }
+        buf = pool.take();
         seg.done.fetch_add(n as u64, Ordering::Relaxed);
         sh.fetched.fetch_add(n as u64, Ordering::Relaxed);
 
@@ -1012,11 +1051,12 @@ async fn stream_segment(
         let elapsed = last_rate.elapsed();
         if elapsed >= RATE_WINDOW {
             let sample = bytes_since as f64 / elapsed.as_secs_f64();
-            seg.rate.lock().unwrap().update(sample);
+            seg.rate.note(sample);
             last_rate = Instant::now();
             bytes_since = 0;
         }
     };
+    pool.give(buf);
 
     // Hand the connection to the next claim, but only when this response ended cleanly. Anything
     // else (a cancel, an early close, a bad status) leaves it in an unknown state.
@@ -1089,7 +1129,7 @@ async fn hedge_slow(
         let segs = sh.segs.lock().unwrap();
         segs.iter()
             .filter(|s| s.busy.load(Ordering::Relaxed))
-            .filter(|s| !s.hedged.load(Ordering::Relaxed) && s.hedge_start.lock().unwrap().is_none())
+            .filter(|s| !s.hedged.load(Ordering::Relaxed) && s.hedge_start().is_none())
             .filter(|s| s.remaining() >= sh.hedge_min_remaining)
             .filter(|s| s.rate() * 2.0 < best)
             .min_by(|a, b| a.rate().partial_cmp(&b.rate()).unwrap_or(std::cmp::Ordering::Equal))
@@ -1119,7 +1159,7 @@ async fn hedge_slow(
             if resp.status != 206 {
                 return None;
             }
-            let mut buf = vec![0u8; READ_BUF];
+            let mut buf = writer2.pool().take();
             let mut pos = start;
             while pos < end {
                 if *sh2.cancel.borrow() {
@@ -1130,7 +1170,9 @@ async fn hedge_slow(
                 if n == 0 {
                     return None;
                 }
-                writer2.write(pos, buf[..n].to_vec()).await.ok()?;
+                let chunk = std::mem::take(&mut buf);
+                writer2.write(pos, chunk, n).await.ok()?;
+                buf = writer2.pool().take();
                 pos += n as u64;
             }
             Some(())
@@ -1139,9 +1181,8 @@ async fn hedge_slow(
         if ok.is_some() {
             // The tail is on disk now; the segment's reader stops at this boundary. `done` is left
             // alone: it moves the reader, and the bytes before `start` are not all there yet.
-            *victim.hedge_start.lock().unwrap() = Some(start);
-            victim.rate.lock().unwrap().reset();
-            let _ = sh2.fetched.fetch_add(0, Ordering::Relaxed);
+            victim.set_hedge_start(start);
+            victim.rate.reset();
         } else {
             victim.hedged.store(false, Ordering::Relaxed);
         }
@@ -1182,9 +1223,10 @@ fn seg_views(sh: &Shared) -> Vec<SegView> {
             id: s.id,
             start: s.start,
             end: s.eff_end(),
-            done: s.done().min(s.remaining() + s.done()),
+            // Progress within the segment as the UIs draw it: frontier, not the raw counter.
+            done: (s.frontier() - s.start).min(s.end() - s.start),
             rate: s.rate(),
-            hedged: s.hedge_start.lock().unwrap().is_some(),
+            hedged: s.hedge_start().is_some(),
         })
         .collect();
     drop(guard);
@@ -1234,10 +1276,10 @@ async fn publish(
         "written={} speed={:.2}MB/s active={} alive={} target={} segs={}",
         written,
         speed / 1e6,
-        sh.active.load(Ordering::Relaxed),
-        sh.alive.load(Ordering::Relaxed),
-        sh.target.load(Ordering::Relaxed),
-        sh.segs.lock().unwrap().len()
+        snap.active,
+        snap.alive,
+        snap.target,
+        snap.segments.len()
     );
     emit(progress, snap);
 }

@@ -55,7 +55,8 @@ fn options(cli: &Cli) -> Options {
         keep_alive: true,
         fan_out: false,
         force: true,
-        retries: 3,
+        retries: 12,
+        proxy: std::env::var("https_proxy").or_else(|_| std::env::var("http_proxy")).ok(),
     }
 }
 
@@ -401,7 +402,7 @@ async fn main() -> io::Result<()> {
         }
     }
 
-    let _ = dl.handle.pause();
+    dl.handle.pause();
     let _ = dl.task.await;
     drop(guard);
     Ok(())

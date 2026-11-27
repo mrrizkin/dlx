@@ -4,7 +4,7 @@ use std::net::IpAddr;
 
 use url::Url;
 
-use crate::http::{Client, Response};
+use crate::http::Client;
 use crate::{Error, Result};
 
 /// What the server told us about the resource.
@@ -82,7 +82,7 @@ fn file_name_from_disposition(value: &str) -> Option<String> {
 }
 
 fn file_name_from_url(url: &Url) -> Option<String> {
-    let last = url.path_segments()?.filter(|s| !s.is_empty()).last()?;
+    let last = url.path_segments()?.rev().find(|s| !s.is_empty())?;
     Some(percent_decode(last))
 }
 
@@ -116,17 +116,6 @@ pub fn sanitize_file_name(name: &str) -> String {
         "download.bin".to_string()
     } else {
         trimmed
-    }
-}
-
-/// Reads and discards a probe response body (some servers send one even for a 0-0 range).
-pub async fn drain(resp: &mut Response) {
-    let mut buf = [0u8; 4096];
-    for _ in 0..4 {
-        match resp.body.read(&mut buf).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => continue,
-        }
     }
 }
 

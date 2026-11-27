@@ -69,9 +69,19 @@ struct Cli {
     #[arg(long, default_value = "256M", value_parser = parse_size)]
     sync_every: usize,
 
+    /// Attempts per segment before giving up on it
+    #[arg(long, default_value_t = 12)]
+    retries: u32,
+
     /// Print only the final report
     #[arg(short, long)]
     quiet: bool,
+
+    /// Send every connection through an HTTP proxy: http://[user:pass@]host:port
+    ///
+    /// Falls back to the $https_proxy / $http_proxy environment variables, as other tools do.
+    #[arg(long, value_name = "URL")]
+    proxy: Option<String>,
 }
 
 #[derive(Subcommand, Debug, Clone)]
@@ -172,8 +182,22 @@ fn options_from(cli: &Cli, url: String) -> Options {
         keep_alive: !cli.no_keep_alive,
         fan_out: cli.fan_out,
         force: cli.force,
-        retries: 3,
+        retries: cli.retries.max(1),
+        proxy: cli.proxy.clone().or_else(env_proxy),
     }
+}
+
+/// `--proxy` wins; otherwise the conventional environment variables, in the order tools expect.
+fn env_proxy() -> Option<String> {
+    for key in ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"] {
+        if let Some(v) = std::env::var_os(key) {
+            let v = v.to_string_lossy().trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
 }
 
 #[tokio::main]
@@ -239,8 +263,8 @@ async fn run_one(opts: Options, quiet: bool) -> i32 {
         match &snap.state {
             State::Probing => bar.set_message("probing"),
             State::Downloading => {
-                if snap.total.is_some() {
-                    bar.set_length(snap.total.unwrap());
+                if let Some(total) = snap.total {
+                    bar.set_length(total);
                 }
                 bar.set_position(snap.written);
                 bar.set_message(format!(
@@ -264,7 +288,7 @@ async fn run_one(opts: Options, quiet: bool) -> i32 {
             State::Completed => {
                 if !quiet {
                     println!(
-                        "{}  in {}  ({} avg, {} conns peak, {} hedges, {} retries, {} reused)",
+                        "{}  in {}  ({} avg, {} conns peak, {} hedges, {} retries, {} reused, {}/{} buffers recycled)",
                         fmt_bytes(report.bytes),
                         fmt_eta(Some(report.elapsed)),
                         fmt_speed(report.bytes as f64 / report.elapsed.as_secs_f64().max(1e-9)),
@@ -272,6 +296,8 @@ async fn run_one(opts: Options, quiet: bool) -> i32 {
                         report.hedges,
                         report.retries,
                         report.reused,
+                        report.buffers_reused,
+                        report.buffers_reused + report.buffers_allocated,
                     );
                 }
                 0

@@ -18,11 +18,20 @@ pub use engine::{part_path, Handle, Options, Report, SegView, Snapshot, State};
 pub use error::{Error, Result};
 pub use http::ClientConfig;
 
-use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+
+/// Whether `DLX_TRACE` is set, read once.
+///
+/// The macros that use it sit in the read path's error handling and in the supervisor; `var_os`
+/// walks the environment on every call, so it is worth one atomic load instead.
+pub(crate) fn trace_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DLX_TRACE").is_some())
+}
 
 /// A running download: control handle, progress receiver and the supervisor's join handle.
 pub struct Download {

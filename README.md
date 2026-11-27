@@ -36,6 +36,8 @@ IDM have done for years.
 | Failed spans | retried before new splits | reassigned | **retried first, parked in a backoff window instead of dropped** |
 | TLS sessions | process-wide cache | n/a | **one shared config, 512-session resumption cache** |
 | Connection reuse | connection kept for the next chunk | n/a | **same, plus 4 queued segments per connection so one setup serves four** |
+| Read buffers | allocated per chunk | allocated per part | **recycled through a pool: 4 100 of 4 200 chunks allocate nothing** |
+| HTTP proxy | no | system proxy | **`--proxy`, `CONNECT` for TLS, absolute-form for plain HTTP** |
 
 ## Measured
 
@@ -74,8 +76,9 @@ constant that current `libc` no longer defines. `vendor/xattr` is a one-line loc
 
 ```
 dlx <URL> [-o FILE] [-x CONNECTIONS] [--max-connections N] [--hedge N] [--rcvbuf 8M]
-          [-H 'Name: value']... [--no-keep-alive] [--fan-out] [--force]
-          [--no-adaptive] [--no-resume] [--read-timeout SECS] [--sync-every 256M] [-q]
+          [-H 'Name: value']... [--proxy http://user:pass@host:port] [--no-keep-alive]
+          [--fan-out] [--force] [--retries N] [--no-adaptive] [--no-resume]
+          [--read-timeout SECS] [--sync-every 256M] [-q]
 dlx bench <URL> [--sweep 1,2,4,8,16] [--sample-mib 64] [--keep]
 ```
 
@@ -90,6 +93,13 @@ dlx bench <URL> [--sweep 1,2,4,8,16] [--sample-mib 64] [--keep]
   connection, so a CDN's per-connection cap is paid per edge, not once.
 - `--force` overwrites an existing output file. Without it, an existing file is a hard error
   (a paused download still resumes, because it resumes into its own `.dlx.part`).
+- `--proxy` sends everything through an HTTP proxy (`$https_proxy`/`$http_proxy` are used when the
+  flag is absent). TLS targets go through `CONNECT` with the end-to-end session intact; plain `http://`
+  targets are sent as absolute-form requests, so they need no tunnel. Credentials in the URL become
+  `Proxy-Authorization: Basic`; a `407` is reported as a proxy error, not a download failure.
+  Fan-out is skipped when a proxy is in use — every connection goes to the proxy anyway.
+- `--retries N` sets how many attempts a single segment gets before it is given up on (default 12,
+  each retry backing off further).
 - `--no-adaptive` pins the connection count, which is what you want when benchmarking.
 - A `429`/`503` with `Retry-After` is honoured and cuts the connection target, instead of being
   retried harder.
@@ -136,6 +146,8 @@ The supervisor loop owns the clock:
    sidecar claim bytes that are not on stable storage.
 
 Details and the reasoning behind each choice: [`docs/design.md`](docs/design.md).
+Where the CPU actually goes, and what was measured before being changed:
+[`docs/audit.md`](docs/audit.md).
 
 ## Platform
 
@@ -147,25 +159,31 @@ IOCP/Registered-I/O backend instead of `pwritev`. Being Linux-only is deliberate
 ## Tests
 
 ```bash
-cargo test                       # 8 unit + 14 end-to-end + 3 connection-reuse tests
+cargo test                       # 10 unit + 14 end-to-end + 3 reuse + 4 proxy tests
 cargo test -p dlx-core --test engine   # the end-to-end set alone
 cargo test -p dlx-core --test keepalive # reuse, and what a lying server does to it
+cargo test -p dlx-core --test proxy    # absolute-form, CONNECT + credentials, 407
 cargo run -p dlx-core --release --example handshake -- <url> 24  # per-request cost, fresh vs reused
+cargo run -p dlx-core --release --example serve -- 1024 8080     # local origin, for CPU measurement
 ```
 
 The end-to-end suite runs a real local HTTP server thread and drives the real engine over TCP:
 ranged download byte-exactness, single connection, server without range support, `429` retry,
 dropped connection mid-segment, redirect, forwarded `Authorization`, pinned-address fan-out path,
 overwrite protection, pause-then-resume, hedging of a lone slow segment, transient-drop retry,
-and fast fail on a permanent 404.
+and fast fail on a permanent 404. The proxy suite runs a real forwarding proxy: a plain-HTTP download
+through it (checking the requests arrive in absolute form), a `CONNECT` with credentials, and a `407`.
 
 ## Status
 
-Working: HTTP/1.1 ranged downloads, resume, connection reuse, AIMD with rate-limit backoff, hedging
-(by rate, not by tail size), endgame fine splitting, failed-span retry priority with backoff,
-fan-out, extra headers, pause/resume, CLI/TUI/GUI, benchmark sweep, 25 tests.
+Working: HTTP/1.1 ranged downloads, resume, connection reuse, buffer recycling, AIMD with
+rate-limit backoff, hedging (by rate, not by tail size), endgame fine splitting, failed-span retry
+priority with backoff, fan-out, extra headers, HTTP proxy (`CONNECT` and absolute-form), pause/resume,
+CLI/TUI/GUI, benchmark sweep, 31 tests.
 
-Not yet: `io_uring` write path (batched `pwritev` is within a few percent at gigabit speed),
-HLS/DASH, browser integration, HTTP proxy, checksum verification, multi-file queue.
+Not yet: `io_uring` write path (batched `pwritev` is within a few percent at gigabit speed, and the
+measurement in [`docs/audit.md`](docs/audit.md) says the remaining cost is the kernel's two copies,
+not our syscalls), `kTLS` + `splice`, HLS/DASH, browser integration, checksum verification,
+multi-file queue.
 
 Only download what you are allowed to download.
