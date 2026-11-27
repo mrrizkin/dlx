@@ -30,6 +30,12 @@ struct Behaviour {
     auth: Option<String>,
     /// Delay between 64 KiB body chunks, to make pausing mid-download deterministic.
     chunk_delay: Option<Duration>,
+    /// Serve a range starting at this offset very slowly (models one bad connection).
+    slow_from_start: Option<(u64, Duration)>,
+    /// Drop the connection with no response at all for the first N wide range requests.
+    drop_first: AtomicUsize,
+    /// Answer 404 to wide range requests while the probe (a 1-byte range) still succeeds.
+    gone: bool,
 }
 
 struct Server {
@@ -105,6 +111,14 @@ fn handle(mut stream: TcpStream, data: &[u8], b: &Behaviour) {
     let is_probe = matches!(range, Some((a, z)) if a == z);
     let chunky = matches!(range, Some((a, z)) if z > a);
 
+    if chunky && b.gone {
+        return respond(&mut stream, 404, &[], b"gone", None);
+    }
+    if chunky && b.drop_first.load(Ordering::Relaxed) > 0 {
+        // No status line, no body: exactly what a reset connection looks like to the client.
+        b.drop_first.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
     if chunky && b.rate_limit.load(Ordering::Relaxed) > 0 {
         b.rate_limit.fetch_sub(1, Ordering::Relaxed);
         return respond(&mut stream, 429, &[("Retry-After", "1".to_string())], b"", None);
@@ -127,6 +141,10 @@ fn handle(mut stream: TcpStream, data: &[u8], b: &Behaviour) {
     }
     let last = last.min(total - 1);
     let body = &data[first as usize..=last as usize];
+    let delay = match b.slow_from_start {
+        Some((offset, d)) if first == offset => Some(d),
+        _ => b.chunk_delay,
+    };
     let hdrs = [
         ("Content-Range", format!("bytes {first}-{last}/{total}")),
         ("Content-Length", body.len().to_string()),
@@ -145,7 +163,7 @@ fn handle(mut stream: TcpStream, data: &[u8], b: &Behaviour) {
         return;
     }
     let _ = is_probe;
-    respond(&mut stream, 206, &hdrs, body, b.chunk_delay);
+    respond(&mut stream, 206, &hdrs, body, delay);
 }
 
 fn respond(
@@ -383,6 +401,62 @@ async fn pause_then_resume() {
     assert_eq!(state, State::Completed);
     assert!(report.resumed_from > 0, "resume must reuse bytes from the first run");
     assert_eq!(std::fs::read(&out).expect("read"), data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hedges_a_lone_slow_segment() {
+    // 8 MiB over 2 connections: [0,4M) and [4M,8M). The second one is served at ~1 MB/s, so by the
+    // time the other connection is done it is the only thing left and clearly the slow one.
+    let data = payload(8 << 20);
+    let server = serve(
+        data.clone(),
+        Behaviour {
+            slow_from_start: Some((4 << 20, Duration::from_millis(64))),
+            ..Default::default()
+        },
+    );
+    let out = temp_out("hedge");
+    let mut opts = options(server.url("/file"), out.clone(), 2);
+    opts.hedges = 1;
+    opts.hedge_min_remaining = 512 << 10;
+    opts.hedge_max_bytes = 512 << 10;
+
+    let (res, out) = run(opts).await;
+    let (report, state) = res.expect("download");
+    assert_eq!(state, State::Completed);
+    assert!(report.hedges >= 1, "a lone slow segment must be hedged, got {}", report.hedges);
+    assert_eq!(std::fs::read(&out).expect("read"), data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transient_drop_is_retried_not_dropped() {
+    let data = payload(1 << 20);
+    let server = serve(
+        data.clone(),
+        Behaviour { drop_first: AtomicUsize::new(3), ..Default::default() },
+    );
+    let out = temp_out("dropfirst");
+    let (res, out) = run(options(server.url("/file"), out.clone(), 3)).await;
+    let (report, state) = res.expect("download");
+    assert_eq!(state, State::Completed);
+    assert!(report.retries >= 1);
+    assert_eq!(std::fs::read(&out).expect("read"), data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permanent_404_fails_fast_instead_of_retrying() {
+    let data = payload(1 << 20);
+    let server = serve(data, Behaviour { gone: true, ..Default::default() });
+    let out = temp_out("gone");
+    let started = std::time::Instant::now();
+    let (res, _) = run(options(server.url("/file"), out, 2)).await;
+    let err = res.expect_err("404 on the segments must fail the download");
+    assert!(err.contains("404"), "unexpected error: {err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "a 404 must not be retried with backoff, took {:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -153,9 +153,13 @@ impl Client {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_config = rustls::ClientConfig::builder()
+        let mut tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        // One config, shared by every connection this process makes: rustls then resumes TLS
+        // sessions across segments and across downloads, so a new segment costs one round trip
+        // instead of a full handshake. (XDM carries a process-wide session cache for the same reason.)
+        tls_config.resumption = rustls::client::Resumption::in_memory_sessions(512);
         Ok(Self { tls: TlsConnector::from(Arc::new(tls_config)), cfg })
     }
 

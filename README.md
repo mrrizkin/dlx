@@ -32,6 +32,9 @@ IDM have done for years.
 | Resume source of truth | synced state | saved positions | **sidecar written only after `fsync`** |
 | Rate limits (`429`/`Retry-After`) | ignored | ignored | **honoured, and the connection count backs off** |
 | CDN edge addresses | one | one | **`--fan-out`: one segment per reachable address** |
+| Endgame | tail racing below 256 KiB | last segment runs alone | **split floor drops to 128 KiB under the last 8 MiB** |
+| Failed spans | retried before new splits | reassigned | **retried first, parked in a backoff window instead of dropped** |
+| TLS sessions | process-wide cache | n/a | **one shared config, 512-session resumption cache** |
 
 ## Measured
 
@@ -141,19 +144,21 @@ IOCP/Registered-I/O backend instead of `pwritev`. Being Linux-only is deliberate
 ## Tests
 
 ```bash
-cargo test                       # 7 unit tests + 11 end-to-end tests
+cargo test                       # 8 unit tests + 14 end-to-end tests
 cargo test -p dlx-core --test engine   # the end-to-end set alone
 ```
 
 The end-to-end suite runs a real local HTTP server thread and drives the real engine over TCP:
 ranged download byte-exactness, single connection, server without range support, `429` retry,
 dropped connection mid-segment, redirect, forwarded `Authorization`, pinned-address fan-out path,
-overwrite protection, pause-then-resume, and 404 handling.
+overwrite protection, pause-then-resume, hedging of a lone slow segment, transient-drop retry,
+and fast fail on a permanent 404.
 
 ## Status
 
-Working: HTTP/1.1 ranged downloads, resume, AIMD with rate-limit backoff, hedging, fan-out,
-extra headers, pause/resume, CLI/TUI/GUI, benchmark sweep, end-to-end tests.
+Working: HTTP/1.1 ranged downloads, resume, AIMD with rate-limit backoff, hedging (by rate, not by
+tail size), endgame fine splitting, failed-span retry priority with backoff, fan-out, extra headers,
+pause/resume, CLI/TUI/GUI, benchmark sweep, 22 tests.
 
 Not yet: `io_uring` write path (batched `pwritev` is within a few percent at gigabit speed),
 HLS/DASH, browser integration, HTTP proxy, checksum verification, multi-file queue.

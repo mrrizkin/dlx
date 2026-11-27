@@ -130,7 +130,32 @@ network, because the CDN's first two records were IPv6. Addresses are now filter
 connect before use, fan-out is disabled when fewer than two survive, and a pinned connect that fails
 mid-download falls back to normal resolution instead of failing the segment.
 
-## 12. Where the next wins are
+## 12. What we took from XDM (amati, tiru, modifikasi)
+
+Read in XDM 9's source (`xdm-core/.../web/http/`), then either copied, changed, or rejected:
+
+| XDM | here | verdict |
+|---|---|---|
+| `HttpDownloader.kt` forces `Protocol.HTTP_1_1` | `Client::get_once` never offers h2 | **tiru** — multiplexing shares one cwnd, which is what we are escaping |
+| single `FileChannel` + positional writes, `AsynchronousFileChannel` measured at +47% CPU | one writer thread, `pwritev` batches, `posix_fallocate` | **tiru + modifikasi** — same reasoning, but batched syscalls and hand-rolled positioning |
+| `splitChuck()`: suffix half of the largest chunk, `if (rem < MIN_SPLIT_BYTES) return` | `split_largest()`: suffix half of the largest remaining span | **tiru** |
+| `MIN_SPLIT_BYTES = 256 KiB` | `MIN_SPLIT = 1 MiB` mid-file, **128 KiB in the endgame** | **modifikasi** — see below |
+| `TailRacer`: a chunk under 256 KiB is fetched by a second thread into memory, committed only if still needed | hedge: the slow segment's tail goes to a second request, written positionally | **modifikasi** — no commit step needed because both copies write identical bytes; and we hedge by rate, not by size |
+| `startTailRacers()` when nothing is big enough to split | not needed: we split down to 128 KiB, which is cheaper than a duplicate request | **modifikasi** |
+| `retryFailedChunk(rc)` runs *before* every new split | `claim()` prefers spans with `retries > 0`; a temporary failure parks the span in a backoff window instead of retiring it | **tiru** |
+| `takeOverChunk` lets a finished chunk reclaim an adjacent failure | a worker immediately claims the next span; failures are re-claimable by anyone after their window | **tiru** (simpler mechanism) |
+| 256 KiB read buffer per chunk | `READ_BUF = 256 KiB` | **tiru** |
+| `SharedTls.kt` process-wide session cache | one `ClientConfig` for the whole process, `Resumption::in_memory_sessions(512)` | **tiru** |
+| fsync every 8 MiB (`FLUSH_EVERY`) | fsync every 256 MiB | **modifikasi** — their cadence targets FAT32 preallocation; our sidecar only records fsynced bytes, so a crash costs at most one sync interval |
+| fixed `maxSegments` (default 8) | AIMD on measured throughput, 429-aware | **modifikasi** — a fixed number is wrong for half the internet |
+| one connection per chunk, reusing the finished connection for the next chunk | one request per segment, fresh connection per segment | **rejected for now** — XDM saves a handshake per chunk; TLS resumption recovers most of it, and keep-alive would complicate response framing. Worth revisiting at 32+ segments per download |
+
+The endgame is the interesting one. XDM cannot split below 256 KiB, so its last few hundred
+kilobytes are raced by a second thread fetching into memory. We *can* split that small, so
+`effective_min_split` drops the floor to 128 KiB once less than 8 MiB remains, and the last megabytes
+are simply divided among the idle connections. Same goal, one mechanism fewer, no duplicate traffic.
+
+## 13. Where the next wins are
 
 1. `io_uring` writer with registered buffers and multishot reads: worth measuring above ~5 Gbit/s;
    Linux-only, which is now the only platform this targets.

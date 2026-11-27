@@ -34,6 +34,11 @@ pub const MIN_SPLIT: u64 = 1 << 20;
 pub const HEDGE_MIN_REMAINING: u64 = 4 << 20;
 /// How much of a slow segment's tail a hedge fetches.
 pub const HEDGE_MAX_BYTES: u64 = 4 << 20;
+/// Below this much left, split far finer than usual: the endgame is where a download loses its tail.
+pub const ENDGAME_BYTES: u64 = 8 << 20;
+/// The endgame floor. XDM needs a `TailRacer` under 256 KiB because 256 KiB is *their* minimum split;
+/// we can simply split that small, so no duplicate request is needed.
+pub const ENDGAME_MIN_SPLIT: u64 = 128 << 10;
 /// Read buffer per connection.
 pub const READ_BUF: usize = 256 * 1024;
 
@@ -120,6 +125,12 @@ pub struct Options {
     pub user_agent: Option<String>,
     /// Extra request headers: `Authorization`, `Cookie`, `Referer`, ...
     pub headers: Vec<(String, String)>,
+    /// Smallest span worth its own connection.
+    pub min_split: u64,
+    /// Never hedge a segment with less than this left.
+    pub hedge_min_remaining: u64,
+    /// How much of a slow segment's tail a hedge fetches.
+    pub hedge_max_bytes: u64,
     /// Spread segments over the distinct addresses the host resolves to (CDN edge addresses).
     pub fan_out: bool,
     /// Overwrite an existing output file instead of refusing.
@@ -142,6 +153,9 @@ impl Default for Options {
             sync_every: 256 << 20,
             user_agent: None,
             headers: Vec::new(),
+            min_split: MIN_SPLIT,
+            hedge_min_remaining: HEDGE_MIN_REMAINING,
+            hedge_max_bytes: HEDGE_MAX_BYTES,
             fan_out: false,
             force: false,
             retries: 3,
@@ -192,6 +206,8 @@ struct Seg {
     hedged: AtomicBool,
     rate: Mutex<Ewma>,
     retries: AtomicU32,
+    /// Milliseconds since the download started before which this segment must not be re-claimed.
+    ready_at: AtomicU64,
 }
 
 impl Seg {
@@ -207,6 +223,7 @@ impl Seg {
             hedged: AtomicBool::new(false),
             rate: Mutex::new(Ewma::new(0.35)),
             retries: AtomicU32::new(0),
+            ready_at: AtomicU64::new(0),
         }
     }
 
@@ -280,10 +297,16 @@ pub(crate) struct Shared {
     next_id: AtomicU32,
     /// Distinct addresses for fan-out, empty when disabled or unresolvable.
     addrs: Vec<std::net::IpAddr>,
+    /// Best per-segment rate ever observed (f64 bits): the yardstick a slow segment is compared with.
+    best_rate: AtomicU64,
     /// Set when the server answered 429/503: AIMD must not grow this epoch, it must back off.
     throttled: AtomicBool,
     throttle_until: Mutex<Option<Instant>>,
     cancel: watch::Receiver<bool>,
+    start: Instant,
+    min_split: u64,
+    hedge_min_remaining: u64,
+    hedge_max_bytes: u64,
     max_connections: Arc<AtomicUsize>,
     max_hedges: Arc<AtomicUsize>,
 }
@@ -300,12 +323,39 @@ impl Shared {
         self.segs.lock().unwrap().iter().all(|s| s.remaining() == 0 || s.finished.load(Ordering::Relaxed))
     }
 
+    /// Remembers the best rate seen, so a slow segment can be judged without needing a live peer.
+    fn note_rate(&self, rate: f64) {
+        if rate <= 0.0 {
+            return;
+        }
+        let bits = rate.to_bits();
+        let mut current = self.best_rate.load(Ordering::Relaxed);
+        while rate > f64::from_bits(current) {
+            match self.best_rate.compare_exchange_weak(current, bits, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn remaining_total(&self) -> u64 {
+        self.segs.lock().unwrap().iter().map(|s| s.remaining()).sum()
+    }
+
+    /// Failed spans first (XDM does the same: `retryFailedChunk` runs before any new split), then the
+    /// largest remaining span. Spans in their backoff window are skipped, not blocked on.
     fn claim(&self) -> Option<Arc<Seg>> {
+        let now = self.now_ms();
         let segs = self.segs.lock().unwrap();
         let best = segs
             .iter()
-            .filter(|s| !s.busy.load(Ordering::Relaxed) && !s.finished.load(Ordering::Relaxed) && s.remaining() > 0)
-            .max_by_key(|s| s.remaining())?;
+            .filter(|s| !s.busy.load(Ordering::Relaxed) && !s.finished.load(Ordering::Relaxed))
+            .filter(|s| s.remaining() > 0 && s.ready_at.load(Ordering::Relaxed) <= now)
+            .max_by_key(|s| (s.retries.load(Ordering::Relaxed) > 0, s.remaining()))?;
         best.busy.store(true, Ordering::Relaxed);
         Some(best.clone())
     }
@@ -352,11 +402,12 @@ fn split_largest(sh: &Shared) -> bool {
     if !sh.resumable || sh.total.is_none() {
         return false;
     }
+    let floor = effective_min_split(sh.min_split, sh.remaining_total());
     let segs = sh.segs.lock().unwrap();
     let victim = segs
         .iter()
         .filter(|s| !s.hedged.load(Ordering::Relaxed) && s.hedge_start.lock().unwrap().is_none())
-        .filter(|s| s.remaining() >= MIN_SPLIT * 2)
+        .filter(|s| s.remaining() >= floor * 2)
         .max_by_key(|s| s.remaining());
     let Some(victim) = victim else { return false };
 
@@ -527,9 +578,14 @@ pub async fn run(
         stats: Stats::default(),
         next_id: AtomicU32::new(0),
         addrs: fan_out_addrs,
+        best_rate: AtomicU64::new(0),
         throttled: AtomicBool::new(false),
         throttle_until: Mutex::new(None),
         cancel: cancel.clone(),
+        start: started,
+        min_split: opts.min_split.max(1),
+        hedge_min_remaining: opts.hedge_min_remaining,
+        hedge_max_bytes: opts.hedge_max_bytes.max(1),
         max_connections: handle.max_connections.clone(),
         max_hedges: handle.hedges.clone(),
     });
@@ -593,7 +649,7 @@ pub async fn run(
                 // Grow the table when there is a connection to spare, then hedge what is slow.
                 let target = sh.target.load(Ordering::Relaxed);
                 let mut guard = 0;
-                while open_segments(&sh) < target && guard < 16 {
+                while open_segments(&sh) < target && guard < 32 {
                     if !split_largest(&sh) {
                         break;
                     }
@@ -761,8 +817,21 @@ async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: 
         };
 
         sh.active.fetch_add(1, Ordering::Relaxed);
+        let before = seg.done();
+        let claimed_at = Instant::now();
         let outcome = stream_segment(&sh, &client, &writer, &seg, &url, &mut buf).await;
         sh.active.fetch_sub(1, Ordering::Relaxed);
+        // A short-lived segment may never reach the EWMA's sampling window, and then it would look
+        // infinitely slow to the hedger. Feed it the average it actually achieved instead.
+        {
+            let elapsed = claimed_at.elapsed().as_secs_f64();
+            let moved = seg.done().saturating_sub(before) as f64;
+            if elapsed > 0.002 && moved > 0.0 {
+                let sample = moved / elapsed;
+                seg.rate.lock().unwrap().update(sample);
+                sh.note_rate(sample);
+            }
+        }
         seg.busy.store(false, Ordering::Relaxed);
 
         match outcome {
@@ -770,19 +839,24 @@ async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: 
                 if seg.remaining() == 0 {
                     seg.finished.store(true, Ordering::Relaxed);
                 }
-                seg.rate.lock().unwrap().reset();
+                // The last measured rate is kept: a lone slow segment is hedged by comparing it with
+                // what the other segments achieved, finished or not.
             }
             Outcome::Retry { why, after } => {
                 let n = seg.retries.fetch_add(1, Ordering::Relaxed) + 1;
                 sh.stats.retries.fetch_add(1, Ordering::Relaxed);
-                if n > 3 {
+                // A temporary failure parks the span in a backoff window instead of retiring it: the
+                // bytes are still needed, and `split_largest` keeps the rest of the file moving.
+                if n > 12 {
                     sh.stats.note_error(why);
                     seg.finished.store(true, Ordering::Relaxed);
                     continue;
                 }
                 // Jittered exponential backoff, interruptible by a pause; `Retry-After` wins.
-                let backoff = Duration::from_millis(400 * (1 << (n - 1).min(4)) + (n as u64 * 137 % 300));
-                let wait = after.map(|d| d.max(backoff)).unwrap_or(backoff);
+                let step = (n - 1).min(6);
+                let backoff = Duration::from_millis(400 * (1 << step) + (n as u64 * 137 % 300));
+                let wait = after.map(|d| d.max(backoff)).unwrap_or(backoff).min(Duration::from_secs(15));
+                seg.ready_at.store(sh.now_ms() + wait.as_millis() as u64, Ordering::Relaxed);
                 let mut cancel = sh.cancel.clone();
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
@@ -862,7 +936,12 @@ async fn stream_segment(
         return Outcome::Retry { why: format!("rate limited ({})", resp.status), after };
     }
     if resp.status != 206 && resp.status != 200 {
-        return Outcome::Retry { why: format!("server answered {}", resp.status), after: None };
+        // 4xx (other than the rate limits above) will not change on a retry: fail the segment now.
+        let why = format!("server answered {}", resp.status);
+        return match resp.status {
+            400 | 401 | 403 | 404 | 405 | 410 | 451 => Outcome::Failed(why),
+            _ => Outcome::Retry { why, after: None },
+        };
     }
     if sh.resumable && resp.status == 200 {
         // The server ignored the range: writing this at our offset would corrupt the file.
@@ -969,25 +1048,25 @@ async fn hedge_slow(
     if budget == 0 || sh.hedges_active.load(Ordering::Relaxed) >= budget {
         return;
     }
-    let (victim, rates) = {
+    trace!("hedge: checking, budget {budget}");
+    // The yardstick is the best rate any segment ever achieved, not just the live ones: in the
+    // endgame the slow segment is alone, and that is exactly when a second request pays off.
+    let best = f64::from_bits(sh.best_rate.load(Ordering::Relaxed));
+    if best <= 0.0 {
+        return;
+    }
+    let victim = {
         let segs = sh.segs.lock().unwrap();
-        let mut rates: Vec<f64> = segs.iter().filter(|s| s.busy.load(Ordering::Relaxed)).map(|s| s.rate()).collect();
-        rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        if rates.len() < 2 {
-            return;
-        }
-        let median = rates[rates.len() / 2];
-        let victim = segs
-            .iter()
+        segs.iter()
             .filter(|s| s.busy.load(Ordering::Relaxed))
             .filter(|s| !s.hedged.load(Ordering::Relaxed) && s.hedge_start.lock().unwrap().is_none())
-            .filter(|s| s.remaining() >= HEDGE_MIN_REMAINING)
-            .filter(|s| s.rate() * 2.0 < median)
+            .filter(|s| s.remaining() >= sh.hedge_min_remaining)
+            .filter(|s| s.rate() * 2.0 < best)
             .min_by(|a, b| a.rate().partial_cmp(&b.rate()).unwrap_or(std::cmp::Ordering::Equal))
-            .cloned();
-        (victim, rates)
+            .cloned()
     };
-    let (Some(victim), _) = (victim, rates) else { return };
+    let Some(victim) = victim else { return };
+    trace!("hedge: segment {} at {:.0} B/s vs best {:.0} B/s", victim.id, victim.rate(), best);
     victim.hedged.store(true, Ordering::Relaxed);
     sh.stats.hedges.fetch_add(1, Ordering::Relaxed);
     sh.hedges_active.fetch_add(1, Ordering::Relaxed);
@@ -999,7 +1078,7 @@ async fn hedge_slow(
     set.spawn(async move {
         let end = victim.end();
         let eff = victim.eff_end();
-        let bytes = HEDGE_MAX_BYTES.min(eff.saturating_sub(victim.frontier()) / 2).max(1);
+        let bytes = sh2.hedge_max_bytes.min(eff.saturating_sub(victim.frontier()) / 2).max(1);
         let start = eff.saturating_sub(bytes);
         if start < victim.frontier() {
             sh2.hedges_active.fetch_sub(1, Ordering::Relaxed);
@@ -1037,6 +1116,15 @@ async fn hedge_slow(
         }
         sh2.hedges_active.fetch_sub(1, Ordering::Relaxed);
     });
+}
+
+/// Minimum split size, shrinking in the endgame. Pure, so the rule can be tested without a download.
+fn effective_min_split(min_split: u64, remaining_total: u64) -> u64 {
+    if remaining_total < ENDGAME_BYTES {
+        min_split.min(ENDGAME_MIN_SPLIT)
+    } else {
+        min_split
+    }
 }
 
 /// Segments that still have bytes to fetch (busy or not).
@@ -1239,6 +1327,18 @@ fn finish_file(output: &std::path::Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endgame_splits_finer() {
+        // Mid-file: the configured floor.
+        assert_eq!(effective_min_split(MIN_SPLIT, 100 << 20), MIN_SPLIT);
+        // The threshold itself is not the endgame yet.
+        assert_eq!(effective_min_split(MIN_SPLIT, ENDGAME_BYTES), MIN_SPLIT);
+        // Just below it: shrink to 128 KiB, but never grow a smaller user setting.
+        assert_eq!(effective_min_split(MIN_SPLIT, ENDGAME_BYTES - 1), ENDGAME_MIN_SPLIT);
+        assert_eq!(effective_min_split(MIN_SPLIT, 1 << 20), ENDGAME_MIN_SPLIT);
+        assert_eq!(effective_min_split(64 << 10, 1 << 20), 64 << 10);
+    }
 
     #[test]
     fn gap_math() {
