@@ -21,7 +21,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use url::Url;
 
-use crate::http::{Client, ClientConfig};
+use crate::http::{Client, ClientConfig, Conn};
 use crate::probe::Probe;
 use crate::speed::{Ewma, SpeedMeter};
 use crate::state::{self, SavedState, Span};
@@ -34,6 +34,8 @@ pub const MIN_SPLIT: u64 = 1 << 20;
 pub const HEDGE_MIN_REMAINING: u64 = 4 << 20;
 /// How much of a slow segment's tail a hedge fetches.
 pub const HEDGE_MAX_BYTES: u64 = 4 << 20;
+/// Segments per connection created up front: a queue for each worker to work through.
+pub const PRESPLIT: usize = 4;
 /// Below this much left, split far finer than usual: the endgame is where a download loses its tail.
 pub const ENDGAME_BYTES: u64 = 8 << 20;
 /// The endgame floor. XDM needs a `TailRacer` under 256 KiB because 256 KiB is *their* minimum split;
@@ -100,6 +102,8 @@ pub struct Report {
     pub hedges: u64,
     pub retries: u64,
     pub attempts: u64,
+    /// Requests that reused a connection instead of paying for a new one.
+    pub reused: u64,
     pub statuses: Vec<(u16, u64)>,
     pub resumed_from: u64,
 }
@@ -131,6 +135,8 @@ pub struct Options {
     pub hedge_min_remaining: u64,
     /// How much of a slow segment's tail a hedge fetches.
     pub hedge_max_bytes: u64,
+    /// Carry segments on a reused connection instead of one connection per request.
+    pub keep_alive: bool,
     /// Spread segments over the distinct addresses the host resolves to (CDN edge addresses).
     pub fan_out: bool,
     /// Overwrite an existing output file instead of refusing.
@@ -156,6 +162,7 @@ impl Default for Options {
             min_split: MIN_SPLIT,
             hedge_min_remaining: HEDGE_MIN_REMAINING,
             hedge_max_bytes: HEDGE_MAX_BYTES,
+            keep_alive: true,
             fan_out: false,
             force: false,
             retries: 3,
@@ -241,7 +248,9 @@ impl Seg {
     }
 
     fn frontier(&self) -> u64 {
-        self.start + self.done()
+        // A hedge can write past this reader's position, and a split can pull `end` back under it:
+        // bytes beyond the span were not this segment's work, so never report them as progress.
+        (self.start + self.done()).min(self.end())
     }
 
     fn remaining(&self) -> u64 {
@@ -360,19 +369,22 @@ impl Shared {
         Some(best.clone())
     }
 
+    /// Bytes on disk, derived from the same span list the resume state is written from.
+    ///
+    /// Deriving it instead of summing per-segment counters is deliberate: counters can count a byte
+    /// twice (a hedge racing a split, a reader writing into a tail region before the hedge landed)
+    /// and the sum then exceeds the file size, which once made a report look larger than the file.
+    /// Spans cannot: `gaps` over merged spans yields exactly what is missing.
     fn covered(&self) -> u64 {
-        self.segs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|s| {
-                let mut n = s.done();
-                if let Some(h) = *s.hedge_start.lock().unwrap() {
-                    n += s.end().saturating_sub(h);
-                }
-                n
-            })
-            .sum()
+        let mut spans = self.spans();
+        spans.sort_by_key(|s| s.start);
+        match self.total {
+            Some(total) => {
+                let missing: u64 = gaps(&spans, total).iter().map(|(a, b)| b - a).sum();
+                total.saturating_sub(missing)
+            }
+            None => spans.iter().map(|s| s.end.saturating_sub(s.start)).sum(),
+        }
     }
 
     fn spans(&self) -> Vec<Span> {
@@ -446,6 +458,7 @@ pub async fn run(
         cfg.user_agent = ua.clone();
     }
     cfg.extra_headers = opts.headers.clone();
+    cfg.keep_alive = opts.keep_alive;
     let client = Arc::new(Client::new(cfg)?);
 
     emit(&progress, Snapshot {
@@ -502,6 +515,7 @@ pub async fn run(
                     hedges: 0,
                     retries: 0,
                     attempts: 0,
+                    reused: 0,
                     statuses: Vec::new(),
                     resumed_from,
                 };
@@ -515,10 +529,15 @@ pub async fn run(
         },
     }
     // Split up front: waiting for the first epochs would leave most connections idle.
+    //
+    // More segments than connections on purpose. These are a queue, not more parallelism: a worker
+    // that finishes one takes the next, and with keep-alive it does so on the connection it already
+    // has. XDM starts exactly `maxChunk` chunks and lets the rest wait; queuing a few per connection
+    // is what turns one TCP+TLS setup into four segments' worth of work.
     if resumable {
         if let Some(size) = total {
             let usable = (size / MIN_SPLIT).max(1) as usize;
-            let parts = start_conns.min(usable).max(1);
+            let parts = (start_conns * PRESPLIT).min(usable).max(1);
             let mut next = Vec::with_capacity(parts);
             for (a, b) in segs {
                 let n = parts.min(((b - a) / MIN_SPLIT).max(1) as usize);
@@ -606,7 +625,6 @@ pub async fn run(
     let mut cancel_rx = cancel;
 
     let mut last_speed = 0.0;
-    let mut last_fetched = 0u64;
     let mut aimd_state = Aimd::default();
     // A ceiling below the start count would strand workers: keep the target inside it.
     sh.target.fetch_min(sh.max_connections.load(Ordering::Relaxed).max(1), Ordering::Relaxed);
@@ -643,7 +661,6 @@ pub async fn run(
                     aimd(&sh, speed, last_speed, &mut aimd_state, opts.max_connections);
                 }
                 last_speed = speed;
-                last_fetched = fetched;
                 let alive = sh.alive.load(Ordering::Relaxed);
                 peak = peak.max(alive);
                 // Grow the table when there is a connection to spare, then hedge what is slow.
@@ -708,6 +725,7 @@ pub async fn run(
         hedges: sh.stats.hedges.load(Ordering::Relaxed),
         retries: sh.stats.retries.load(Ordering::Relaxed),
         attempts: sh.stats.attempts.load(Ordering::Relaxed),
+        reused: client.reused(),
         statuses: {
             sh.stats.statuses()
         },
@@ -744,7 +762,8 @@ pub async fn run(
         if sh.resumable {
             let _ = save_state(&sh, &writer, &output).await;
         }
-        let written = writer.written.load(Ordering::Relaxed);
+        // What is on disk, not what was written: a hedge may have written some bytes twice.
+        let written = sh.covered();
         let _ = writer.close().await;
         report.bytes = written;
         emit(&progress, Snapshot {
@@ -768,7 +787,7 @@ pub async fn run(
 
     // Done: everything on disk, synced, then one atomic rename.
     writer.sync().await?;
-    let written = writer.written.load(Ordering::Relaxed);
+    let written = sh.covered();
     writer.close().await?;
     if let Some(size) = total {
         let actual = std::fs::metadata(&part)?.len();
@@ -800,6 +819,9 @@ fn spawn_worker(
 
 async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: Url) {
     let mut buf = vec![0u8; READ_BUF];
+    // One connection per worker, carried across claims: a finished chunk hands its connection to the
+    // next one instead of paying for a fresh TCP+TLS setup (XDM's "full reuse of finished connections").
+    let mut conn: Option<Conn> = None;
     loop {
         if sh.cancelled() {
             break;
@@ -819,7 +841,7 @@ async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: 
         sh.active.fetch_add(1, Ordering::Relaxed);
         let before = seg.done();
         let claimed_at = Instant::now();
-        let outcome = stream_segment(&sh, &client, &writer, &seg, &url, &mut buf).await;
+        let outcome = stream_segment(&sh, &client, &writer, &seg, &url, &mut buf, &mut conn).await;
         sh.active.fetch_sub(1, Ordering::Relaxed);
         // A short-lived segment may never reach the EWMA's sampling window, and then it would look
         // infinitely slow to the hedger. Feed it the average it actually achieved instead.
@@ -886,6 +908,7 @@ async fn stream_segment(
     seg: &Seg,
     url: &Url,
     buf: &mut [u8],
+    conn: &mut Option<Conn>,
 ) -> Outcome {
     let from = seg.frontier();
     let end = seg.eff_end();
@@ -903,7 +926,7 @@ async fn stream_segment(
     let mut cancel = sh.cancel.clone();
     // A pause must not wait for the network: the in-flight request is dropped with it.
     let Some(request) = (tokio::select! {
-        r = client.get_via(url, range, pinned) => Some(r),
+        r = client.get_reusing(url, range, pinned, conn) => Some(r),
         _ = cancel.changed() => None,
     }) else {
         return Outcome::Done;
@@ -950,37 +973,37 @@ async fn stream_segment(
 
     let mut last_rate = Instant::now();
     let mut bytes_since = 0u64;
-    loop {
+    let outcome = 'body: loop {
         if sh.cancelled() {
-            return Outcome::Done;
+            break 'body Outcome::Done;
         }
         // The supervisor may have split this segment or a hedge may have taken its tail.
         let limit = seg.eff_end().saturating_sub(seg.frontier());
         if limit == 0 {
-            return Outcome::Done;
+            break 'body Outcome::Done;
         }
         let want = (limit as usize).min(buf.len());
         let n = match tokio::select! {
             r = resp.body.read(&mut buf[..want]) => r,
-            _ = cancel.changed() => return Outcome::Done,
+            _ = cancel.changed() => break 'body Outcome::Done,
         } {
             Ok(n) => n,
             Err(e) => {
-                return Outcome::Retry { why: format!("read: {e}"), after: None };
+                break 'body Outcome::Retry { why: format!("read: {e}"), after: None };
             }
         };
         if n == 0 {
             if sh.resumable && seg.remaining() > 0 {
-                return Outcome::Retry { why: "connection closed early".to_string(), after: None };
+                break 'body Outcome::Retry { why: "connection closed early".to_string(), after: None };
             }
             seg.finished.store(true, Ordering::Relaxed);
-            return Outcome::Done;
+            break 'body Outcome::Done;
         }
 
         let offset = seg.frontier();
         // Identical bytes may also arrive from a hedge; positional writes make that harmless.
         if let Err(e) = writer.write(offset, buf[..n].to_vec()).await {
-            return Outcome::Failed(format!("disk: {e}"));
+            break 'body Outcome::Failed(format!("disk: {e}"));
         }
         seg.done.fetch_add(n as u64, Ordering::Relaxed);
         sh.fetched.fetch_add(n as u64, Ordering::Relaxed);
@@ -993,7 +1016,14 @@ async fn stream_segment(
             last_rate = Instant::now();
             bytes_since = 0;
         }
+    };
+
+    // Hand the connection to the next claim, but only when this response ended cleanly. Anything
+    // else (a cancel, an early close, a bad status) leaves it in an unknown state.
+    if matches!(outcome, Outcome::Done) {
+        *conn = resp.into_conn();
     }
+    outcome
 }
 
 /// Additive increase, multiplicative decrease, driven by measured aggregate throughput.
@@ -1107,7 +1137,8 @@ async fn hedge_slow(
         }
         .await;
         if ok.is_some() {
-            // The tail is on disk now; the segment's reader stops at this boundary.
+            // The tail is on disk now; the segment's reader stops at this boundary. `done` is left
+            // alone: it moves the reader, and the bytes before `start` are not all there yet.
             *victim.hedge_start.lock().unwrap() = Some(start);
             victim.rate.lock().unwrap().reset();
             let _ = sh2.fetched.fetch_add(0, Ordering::Relaxed);

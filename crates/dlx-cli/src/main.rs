@@ -49,6 +49,10 @@ struct Cli {
     #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
     header: Vec<String>,
 
+    /// Do not reuse a connection for the next segment: one TCP+TLS setup per segment, for comparison
+    #[arg(long)]
+    no_keep_alive: bool,
+
     /// Spread segments over the host's distinct addresses (CDN edge addresses)
     #[arg(long)]
     fan_out: bool,
@@ -165,6 +169,7 @@ fn options_from(cli: &Cli, url: String) -> Options {
         min_split: 1 << 20,
         hedge_min_remaining: 4 << 20,
         hedge_max_bytes: 4 << 20,
+        keep_alive: !cli.no_keep_alive,
         fan_out: cli.fan_out,
         force: cli.force,
         retries: 3,
@@ -259,13 +264,14 @@ async fn run_one(opts: Options, quiet: bool) -> i32 {
             State::Completed => {
                 if !quiet {
                     println!(
-                        "{}  in {}  ({} avg, {} conns peak, {} hedges, {} retries)",
+                        "{}  in {}  ({} avg, {} conns peak, {} hedges, {} retries, {} reused)",
                         fmt_bytes(report.bytes),
                         fmt_eta(Some(report.elapsed)),
                         fmt_speed(report.bytes as f64 / report.elapsed.as_secs_f64().max(1e-9)),
                         report.peak_connections,
                         report.hedges,
                         report.retries,
+                        report.reused,
                     );
                 }
                 0

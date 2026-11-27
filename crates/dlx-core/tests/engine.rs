@@ -36,11 +36,17 @@ struct Behaviour {
     drop_first: AtomicUsize,
     /// Answer 404 to wide range requests while the probe (a 1-byte range) still succeeds.
     gone: bool,
+    /// Keep the connection open for further requests instead of answering `Connection: close`.
+    keep_alive: bool,
+    /// Accepted TCP connections, and requests read on them.
+    connections: AtomicUsize,
+    requests: AtomicUsize,
 }
 
 struct Server {
     addr: SocketAddr,
     data: Arc<Vec<u8>>,
+    behaviour: Arc<Behaviour>,
 }
 
 impl Server {
@@ -55,123 +61,147 @@ fn serve(data: Vec<u8>, behaviour: Behaviour) -> Server {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().unwrap();
     let d = data.clone();
+    let listen_behaviour = behaviour.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             let d = d.clone();
-            let b = behaviour.clone();
+            let b = listen_behaviour.clone();
             std::thread::spawn(move || handle(stream, &d, &b));
         }
     });
-    Server { addr, data }
+    Server { addr, data, behaviour }
 }
 
 fn handle(mut stream: TcpStream, data: &[u8], b: &Behaviour) {
-    let mut buf = Vec::new();
+    b.connections.fetch_add(1, Ordering::Relaxed);
+    let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 8192];
     loop {
-        match stream.read(&mut tmp) {
-            Ok(0) | Err(_) => return,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+        // One request head, possibly after bytes of an earlier one (or of a body we over-read).
+        let head_end = loop {
+            if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p + 4;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+            if buf.len() > 64 * 1024 {
+                return;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        buf.drain(..head_end);
+        b.requests.fetch_add(1, Ordering::Relaxed);
+
+        let mut lines = head.split("\r\n");
+        let mut parts = lines.next().unwrap_or("").split_whitespace();
+        let _method = parts.next();
+        let path = parts.next().unwrap_or("/").to_string();
+        let mut headers: HashMap<String, String> = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
         }
-        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
+        // The client keeps its connection only if we say so and it did not ask to close.
+        let keep = b.keep_alive
+            && !headers
+                .get("connection")
+                .map(|v| v.to_ascii_lowercase().contains("close"))
+                .unwrap_or(false);
+
+        if path == "/redir" {
+            return respond(&mut stream, 302, &[("Location", "/file".to_string())], &[], None);
         }
-        if buf.len() > 64 * 1024 {
+        if path == "/missing" {
+            return respond(&mut stream, 404, &[], &[], None);
+        }
+        if let Some(expected) = &b.auth {
+            if headers.get("authorization") != Some(expected) {
+                return respond(&mut stream, 401, &[], b"unauthorized", None);
+            }
+        }
+
+        let total = data.len() as u64;
+        let range = headers.get("range").and_then(|r| parse_range(r));
+        let is_probe = matches!(range, Some((a, z)) if a == z);
+        let chunky = matches!(range, Some((a, z)) if z > a);
+        let _ = is_probe;
+
+        if chunky && b.gone {
+            return respond(&mut stream, 404, &[], b"gone", None);
+        }
+        if chunky && b.drop_first.load(Ordering::Relaxed) > 0 {
+            // No status line, no body: exactly what a reset connection looks like to the client.
+            b.drop_first.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        if chunky && b.rate_limit.load(Ordering::Relaxed) > 0 {
+            b.rate_limit.fetch_sub(1, Ordering::Relaxed);
+            return respond(&mut stream, 429, &[("Retry-After", "1".to_string())], b"", None);
+        }
+
+        if b.ignore_range || range.is_none() {
+            // A server that ignores ranges, or a plain GET.
+            let hdrs = [
+                ("Content-Length", total.to_string()),
+                ("Content-Type", "application/octet-stream".to_string()),
+            ];
+            respond_ka(&mut stream, 200, &hdrs, data, b.chunk_delay, keep);
+            if !keep {
+                return;
+            }
+            continue;
+        }
+
+        let (first, last) = range.unwrap();
+        if first >= total {
+            return respond(&mut stream, 416, &[("Content-Range", format!("bytes */{total}"))], b"", None);
+        }
+        let last = last.min(total - 1);
+        let body = &data[first as usize..=last as usize];
+        let delay = match b.slow_from_start {
+            Some((offset, d)) if first == offset => Some(d),
+            _ => b.chunk_delay,
+        };
+        let hdrs = [
+            ("Content-Range", format!("bytes {first}-{last}/{total}")),
+            ("Content-Length", body.len().to_string()),
+            ("Content-Type", "application/octet-stream".to_string()),
+        ];
+
+        if chunky && b.close_early.swap(false, Ordering::Relaxed) {
+            // Head, then half the body, then hang up: the engine must notice and retry the segment.
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\n{}\r\n",
+                hdrs.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect::<String>()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body[..body.len() / 2]);
+            let _ = stream.flush();
+            return;
+        }
+        respond_ka(&mut stream, 206, &hdrs, body, delay, keep);
+        if !keep {
             return;
         }
     }
-
-    let head = String::from_utf8_lossy(&buf).to_string();
-    let mut lines = head.split("\r\n");
-    let mut parts = lines.next().unwrap_or("").split_whitespace();
-    let _method = parts.next();
-    let path = parts.next().unwrap_or("/").to_string();
-    let mut headers: HashMap<String, String> = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    if path == "/redir" {
-        return respond(&mut stream, 302, &[("Location", "/file".to_string())], &[], None);
-    }
-    if path == "/missing" {
-        return respond(&mut stream, 404, &[], &[], None);
-    }
-    if let Some(expected) = &b.auth {
-        if headers.get("authorization") != Some(expected) {
-            return respond(&mut stream, 401, &[], b"unauthorized", None);
-        }
-    }
-
-    let total = data.len() as u64;
-    let range = headers.get("range").and_then(|r| parse_range(r));
-    let is_probe = matches!(range, Some((a, z)) if a == z);
-    let chunky = matches!(range, Some((a, z)) if z > a);
-
-    if chunky && b.gone {
-        return respond(&mut stream, 404, &[], b"gone", None);
-    }
-    if chunky && b.drop_first.load(Ordering::Relaxed) > 0 {
-        // No status line, no body: exactly what a reset connection looks like to the client.
-        b.drop_first.fetch_sub(1, Ordering::Relaxed);
-        return;
-    }
-    if chunky && b.rate_limit.load(Ordering::Relaxed) > 0 {
-        b.rate_limit.fetch_sub(1, Ordering::Relaxed);
-        return respond(&mut stream, 429, &[("Retry-After", "1".to_string())], b"", None);
-    }
-
-    if b.ignore_range || range.is_none() {
-        // A server that ignores ranges, or a plain GET.
-        return respond(
-            &mut stream,
-            200,
-            &[("Content-Length", total.to_string()), ("Content-Type", "application/octet-stream".into())],
-            data,
-            b.chunk_delay,
-        );
-    }
-
-    let (first, last) = range.unwrap();
-    if first >= total {
-        return respond(&mut stream, 416, &[("Content-Range", format!("bytes */{total}"))], b"", None);
-    }
-    let last = last.min(total - 1);
-    let body = &data[first as usize..=last as usize];
-    let delay = match b.slow_from_start {
-        Some((offset, d)) if first == offset => Some(d),
-        _ => b.chunk_delay,
-    };
-    let hdrs = [
-        ("Content-Range", format!("bytes {first}-{last}/{total}")),
-        ("Content-Length", body.len().to_string()),
-        ("Content-Type", "application/octet-stream".to_string()),
-    ];
-
-    if chunky && b.close_early.swap(false, Ordering::Relaxed) {
-        // Head, then half the body, then hang up: the engine must notice and retry the segment.
-        let head = format!(
-            "HTTP/1.1 206 Partial Content\r\n{}\r\n",
-            hdrs.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect::<String>()
-        );
-        let _ = stream.write_all(head.as_bytes());
-        let _ = stream.write_all(&body[..body.len() / 2]);
-        let _ = stream.flush();
-        return;
-    }
-    let _ = is_probe;
-    respond(&mut stream, 206, &hdrs, body, delay);
 }
 
-fn respond(
+/// A response that ends the connection, as every irregular answer here does.
+fn respond(stream: &mut TcpStream, code: u16, headers: &[(&str, String)], body: &[u8], chunk_delay: Option<Duration>) {
+    respond_ka(stream, code, headers, body, chunk_delay, false);
+}
+
+fn respond_ka(
     stream: &mut TcpStream,
     code: u16,
     headers: &[(&str, String)],
     body: &[u8],
     chunk_delay: Option<Duration>,
+    keep_alive: bool,
 ) {
     let reason = match code {
         200 => "OK",
@@ -183,7 +213,8 @@ fn respond(
         429 => "Too Many Requests",
         _ => "Status",
     };
-    let mut head = format!("HTTP/1.1 {code} {reason}\r\nConnection: close\r\n");
+    let conn = if keep_alive { "keep-alive" } else { "close" };
+    let mut head = format!("HTTP/1.1 {code} {reason}\r\nConnection: {conn}\r\n");
     for (k, v) in headers {
         head.push_str(&format!("{k}: {v}\r\n"));
     }
@@ -405,9 +436,9 @@ async fn pause_then_resume() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hedges_a_lone_slow_segment() {
-    // 8 MiB over 2 connections: [0,4M) and [4M,8M). The second one is served at ~1 MB/s, so by the
-    // time the other connection is done it is the only thing left and clearly the slow one.
-    let data = payload(8 << 20);
+    // 32 MiB, pre-split into 8 spans of 4 MiB (4 per connection). The span at 4 MiB is served at
+    // ~1 MB/s, so by the first epoch it is clearly the slow one, with megabytes still to go.
+    let data = payload(32 << 20);
     let server = serve(
         data.clone(),
         Behaviour {

@@ -35,6 +35,7 @@ IDM have done for years.
 | Endgame | tail racing below 256 KiB | last segment runs alone | **split floor drops to 128 KiB under the last 8 MiB** |
 | Failed spans | retried before new splits | reassigned | **retried first, parked in a backoff window instead of dropped** |
 | TLS sessions | process-wide cache | n/a | **one shared config, 512-session resumption cache** |
+| Connection reuse | connection kept for the next chunk | n/a | **same, plus 4 queued segments per connection so one setup serves four** |
 
 ## Measured
 
@@ -73,7 +74,7 @@ constant that current `libc` no longer defines. `vendor/xattr` is a one-line loc
 
 ```
 dlx <URL> [-o FILE] [-x CONNECTIONS] [--max-connections N] [--hedge N] [--rcvbuf 8M]
-          [-H 'Name: value']... [--fan-out] [--force]
+          [-H 'Name: value']... [--no-keep-alive] [--fan-out] [--force]
           [--no-adaptive] [--no-resume] [--read-timeout SECS] [--sync-every 256M] [-q]
 dlx bench <URL> [--sweep 1,2,4,8,16] [--sample-mib 64] [--keep]
 ```
@@ -83,6 +84,8 @@ dlx bench <URL> [--sweep 1,2,4,8,16] [--sample-mib 64] [--keep]
 - `--rcvbuf 8M` sets `SO_RCVBUF` before `connect` (best effort; the kernel clamps to
   `net.core.rmem_max`). Worth trying on high bandwidth × high RTT links.
 - `-H 'Authorization: Bearer ...'` (repeatable) sends extra headers: auth, cookies, referer.
+- `--no-keep-alive` opens a fresh connection for every segment, for comparing the reuse path
+  against what it replaces.
 - `--fan-out` spreads segments over the host's distinct addresses that actually accept a TCP
   connection, so a CDN's per-connection cap is paid per edge, not once.
 - `--force` overwrites an existing output file. Without it, an existing file is a hard error
@@ -144,8 +147,10 @@ IOCP/Registered-I/O backend instead of `pwritev`. Being Linux-only is deliberate
 ## Tests
 
 ```bash
-cargo test                       # 8 unit tests + 14 end-to-end tests
+cargo test                       # 8 unit + 14 end-to-end + 3 connection-reuse tests
 cargo test -p dlx-core --test engine   # the end-to-end set alone
+cargo test -p dlx-core --test keepalive # reuse, and what a lying server does to it
+cargo run -p dlx-core --release --example handshake -- <url> 24  # per-request cost, fresh vs reused
 ```
 
 The end-to-end suite runs a real local HTTP server thread and drives the real engine over TCP:
@@ -156,9 +161,9 @@ and fast fail on a permanent 404.
 
 ## Status
 
-Working: HTTP/1.1 ranged downloads, resume, AIMD with rate-limit backoff, hedging (by rate, not by
-tail size), endgame fine splitting, failed-span retry priority with backoff, fan-out, extra headers,
-pause/resume, CLI/TUI/GUI, benchmark sweep, 22 tests.
+Working: HTTP/1.1 ranged downloads, resume, connection reuse, AIMD with rate-limit backoff, hedging
+(by rate, not by tail size), endgame fine splitting, failed-span retry priority with backoff,
+fan-out, extra headers, pause/resume, CLI/TUI/GUI, benchmark sweep, 25 tests.
 
 Not yet: `io_uring` write path (batched `pwritev` is within a few percent at gigabit speed),
 HLS/DASH, browser integration, HTTP proxy, checksum verification, multi-file queue.

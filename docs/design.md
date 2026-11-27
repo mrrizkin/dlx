@@ -148,12 +148,27 @@ Read in XDM 9's source (`xdm-core/.../web/http/`), then either copied, changed, 
 | `SharedTls.kt` process-wide session cache | one `ClientConfig` for the whole process, `Resumption::in_memory_sessions(512)` | **tiru** |
 | fsync every 8 MiB (`FLUSH_EVERY`) | fsync every 256 MiB | **modifikasi** — their cadence targets FAT32 preallocation; our sidecar only records fsynced bytes, so a crash costs at most one sync interval |
 | fixed `maxSegments` (default 8) | AIMD on measured throughput, 429-aware | **modifikasi** — a fixed number is wrong for half the internet |
-| one connection per chunk, reusing the finished connection for the next chunk | one request per segment, fresh connection per segment | **rejected for now** — XDM saves a handshake per chunk; TLS resumption recovers most of it, and keep-alive would complicate response framing. Worth revisiting at 32+ segments per download |
+| one connection per chunk, reusing the finished connection for the next chunk | a worker keeps its `Conn` across claims; `Response::into_conn` hands it back only when the body was read to the last byte and the server did not say `close` | **tiru** — this was the one place XDM was ahead. Measured on cdn.kernel.org: a one-byte range request costs 66.5 ms on a fresh connection and 19.0 ms on a reused one, so each skipped handshake is worth ~47 ms |
+| `startChunks()` starts exactly `maxChunk` chunks and lets the rest wait as `Ready` | pre-split into `connections × 4` segments, which are a queue rather than more parallelism | **modifikasi** — without a queue each worker uses its connection once and the reuse code never runs; with it, a 134 MiB download goes from ~0 to 24 reused requests, and 5-run medians went from 21.4 to 23.6 MiB/s (+10%, noisy CDN) |
 
 The endgame is the interesting one. XDM cannot split below 256 KiB, so its last few hundred
 kilobytes are raced by a second thread fetching into memory. We *can* split that small, so
 `effective_min_split` drops the floor to 128 KiB once less than 8 MiB remains, and the last megabytes
 are simply divided among the idle connections. Same goal, one mechanism fewer, no duplicate traffic.
+
+### The accounting bug that came with it
+
+`Report.bytes` used to be `writer.written` and progress used a sum of per-segment `done` counters.
+Both count *writes*, and a hedge writes bytes another reader may also have written, so a hedged
+download could report more bytes than the file had (137.7 MiB for a 133.6 MiB file, md5 still
+correct — the file was fine, the number was not). Worse, the same counters fed the "all segments
+finished but bytes are missing" failure check, where an over-count could hide a hole.
+
+Everything that answers "what is on disk" is now derived from one place: `spans()` (segment
+frontiers plus hedged tails) merged through `gaps()`, the same function the resume sidecar is built
+from. `covered()` = total − missing. Counters are only ever used to move a reader forward, and
+`frontier()` is clamped at the segment's end so a reader that wrote past a hedge boundary cannot
+inflate it.
 
 ## 13. Where the next wins are
 
@@ -161,7 +176,8 @@ are simply divided among the idle connections. Same goal, one mechanism fewer, n
    Linux-only, which is now the only platform this targets.
 2. `kTLS` + `splice`: genuinely zero-copy receive for HTTPS, at the cost of kernel/cipher
    compatibility and a pipe in the middle.
-3. Multi-IP fan-out: resolve all A/AAAA records and spread segments over the CDN's edge addresses,
-   the one per-connection cap that connection count alone cannot beat.
+3. Pre-open the next segment's connection while the current one is streaming: with keep-alive the
+   setup cost is now only paid once per connection, but the *first* request on each still waits for
+   a TCP+TLS handshake before any bytes can flow.
 4. HLS/DASH: the same scheduler over a segment list instead of byte ranges.
 5. HTTP `CONNECT` proxy support: the remaining common network requirement after auth headers.

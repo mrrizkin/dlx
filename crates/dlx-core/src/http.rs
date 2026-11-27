@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,6 +45,8 @@ pub struct ClientConfig {
     pub extra_headers: Vec<(String, String)>,
     /// Stagger between connection attempts to different addresses (RFC 8305 style).
     pub happy_eyeballs_step: Duration,
+    /// Carry requests on one connection instead of opening one per request. Off only for comparison.
+    pub keep_alive: bool,
 }
 
 impl Default for ClientConfig {
@@ -56,6 +59,7 @@ impl Default for ClientConfig {
             max_redirects: 10,
             extra_headers: Vec::new(),
             happy_eyeballs_step: Duration::from_millis(250),
+            keep_alive: true,
         }
     }
 }
@@ -77,6 +81,20 @@ impl Response {
         self.headers.get(name).map(|s| s.as_str())
     }
 
+    /// Takes the connection back, if this response left it in a state that can carry another
+    /// request. Callers keep it and skip the next connect + handshake entirely.
+    pub fn into_conn(self) -> Option<Conn> {
+        let Response { body, .. } = self;
+        let Body { conn, pending, pending_pos, remaining, reusable, .. } = body;
+        // Nothing left unread, nothing extra buffered (a server that overruns Content-Length would
+        // otherwise have its surplus read as the next response's status line), and the server did
+        // not ask us to close.
+        if !reusable || remaining != Some(0) || pending_pos != pending.len() {
+            return None;
+        }
+        conn
+    }
+
     /// Total size of the resource, from `Content-Range` (206) or `Content-Length` (200).
     pub fn total_size(&self) -> Option<u64> {
         if let Some(cr) = self.header("content-range") {
@@ -92,7 +110,10 @@ impl Response {
 
 /// The response body, read incrementally. Never buffers the whole body.
 pub struct Body {
-    io: tokio::io::ReadHalf<Box<dyn AsyncStream>>,
+    /// Owned so the connection survives the body: see `Response::into_conn`.
+    conn: Option<Conn>,
+    /// Whether the response left the connection usable once the body is fully read.
+    reusable: bool,
     /// Bytes that arrived together with the head and have not been handed out yet.
     pending: Vec<u8>,
     pending_pos: usize,
@@ -128,7 +149,10 @@ impl Body {
         if want == 0 {
             return Ok(0);
         }
-        let n = match tokio::time::timeout(self.read_timeout, self.io.read(&mut buf[..want])).await {
+        let Some(conn) = self.conn.as_mut() else {
+            return Ok(0);
+        };
+        let n = match tokio::time::timeout(self.read_timeout, conn.io.read(&mut buf[..want])).await {
             Ok(res) => res?,
             Err(_) => {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "read timeout"));
@@ -141,10 +165,135 @@ impl Body {
     }
 }
 
+/// One open HTTP/1.1 connection that carries several requests, the way XDM reuses a chunk's
+/// connection for the next chunk. A segment boundary then costs a request, not a TCP+TLS setup.
+pub struct Conn {
+    io: Box<dyn AsyncStream>,
+    host: String,
+    port: u16,
+    tls: bool,
+    read_timeout: Duration,
+    served: u32,
+}
+
+impl Conn {
+    pub fn served(&self) -> u32 {
+        self.served
+    }
+
+    /// Sends one request on this connection and reads its head. The connection is consumed: it comes
+    /// back through `Response::into_conn` only if the body was read to the end.
+    pub async fn get(mut self, url: &Url, range: Option<(u64, u64)>, cfg: &ClientConfig) -> Result<Response> {
+        let host = url.host_str().ok_or_else(|| Error::Protocol("url has no host".into()))?;
+        let port = url.port_or_known_default().unwrap_or(if self.tls { 443 } else { 80 });
+        if !host.eq_ignore_ascii_case(&self.host) || port != self.port {
+            return Err(Error::Protocol(format!("connection is for {}:{}, not {host}:{port}", self.host, self.port)));
+        }
+
+        let mut path = url.path().to_string();
+        if path.is_empty() {
+            path.push('/');
+        }
+        if let Some(q) = url.query() {
+            path.push('?');
+            path.push_str(q);
+        }
+
+        let mut req = String::with_capacity(512);
+        req.push_str(&format!("GET {path} HTTP/1.1\r\n"));
+        req.push_str(&format!("Host: {}\r\n", self.host));
+        req.push_str(&format!("User-Agent: {}\r\n", cfg.user_agent));
+        req.push_str("Accept: */*\r\n");
+        req.push_str("Accept-Encoding: identity\r\n");
+        // We keep it: that is the whole point of this type. The server may still answer `close`.
+        let keep = if cfg.keep_alive { "keep-alive" } else { "close" };
+        req.push_str(&format!("Connection: {keep}\r\n"));
+        if let Some((start, end)) = range {
+            req.push_str(&format!("Range: bytes={start}-{end}\r\n"));
+        }
+        for (name, value) in &cfg.extra_headers {
+            match name.to_ascii_lowercase().as_str() {
+                // We own these: letting them be overridden would corrupt the transfer.
+                "host" | "range" | "connection" | "content-length" | "accept-encoding" => continue,
+                _ => req.push_str(&format!("{name}: {value}\r\n")),
+            }
+        }
+        req.push_str("\r\n");
+
+        trace!("request {path} on connection #{}", self.served + 1);
+        self.io.write_all(req.as_bytes()).await?;
+        self.io.flush().await?;
+        self.served += 1;
+
+        // Read the head, then hand the rest (usually the first body bytes) to the Body.
+        let mut buf = Vec::with_capacity(16 * 1024);
+        let head_end = loop {
+            let mut chunk = [0u8; 16 * 1024];
+            let n = tokio::time::timeout(self.read_timeout, self.io.read(&mut chunk))
+                .await
+                .map_err(|_| Error::Protocol("timeout while reading response head".into()))??;
+            if n == 0 {
+                return Err(Error::Protocol("connection closed before response head".into()));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = find_head_end(&buf) {
+                break pos;
+            }
+            if buf.len() > MAX_HEAD {
+                return Err(Error::Protocol("response head too large".into()));
+            }
+        };
+
+        trace!("head read: {} bytes", buf.len());
+        let mut hdrs = [httparse::EMPTY_HEADER; 96];
+        let mut parsed = httparse::Response::new(&mut hdrs);
+        let consumed = match parsed.parse(&buf)? {
+            httparse::Status::Complete(n) => n,
+            httparse::Status::Partial => return Err(Error::Protocol("incomplete response head".into())),
+        };
+        debug_assert!(consumed <= head_end + 4);
+
+        let status = parsed.code.ok_or_else(|| Error::Protocol("missing status".into()))?;
+        let mut headers = HashMap::with_capacity(parsed.headers.len());
+        for h in parsed.headers.iter() {
+            headers.insert(h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).trim().to_string());
+        }
+
+        let chunked = headers.get("transfer-encoding").map(|v| v.contains("chunked")).unwrap_or(false);
+        let remaining = if chunked {
+            None
+        } else {
+            headers.get("content-length").and_then(|v| v.parse::<u64>().ok())
+        };
+        let closed = headers
+            .get("connection")
+            .map(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
+            .unwrap_or(false);
+        // A 204/304 style response without Content-Length cannot be framed; nor can chunked.
+        let reusable = !chunked && !closed && cfg.keep_alive && remaining.is_some();
+
+        Ok(Response {
+            status,
+            final_url: url.clone(),
+            headers,
+            body: Body {
+                conn: Some(self),
+                reusable,
+                pending: buf[consumed..].to_vec(),
+                pending_pos: 0,
+                remaining,
+                read_timeout: cfg.read_timeout,
+            },
+        })
+    }
+}
+
 /// A reusable client: holds the TLS configuration and the socket tunables.
 pub struct Client {
     tls: TlsConnector,
     cfg: ClientConfig,
+    /// Requests that were carried on an existing connection instead of a new one.
+    reused: Arc<AtomicU64>,
 }
 
 impl Client {
@@ -160,11 +309,16 @@ impl Client {
         // sessions across segments and across downloads, so a new segment costs one round trip
         // instead of a full handshake. (XDM carries a process-wide session cache for the same reason.)
         tls_config.resumption = rustls::client::Resumption::in_memory_sessions(512);
-        Ok(Self { tls: TlsConnector::from(Arc::new(tls_config)), cfg })
+        Ok(Self { tls: TlsConnector::from(Arc::new(tls_config)), cfg, reused: Arc::new(AtomicU64::new(0)) })
     }
 
     pub fn config(&self) -> &ClientConfig {
         &self.cfg
+    }
+
+    /// How many requests avoided a TCP+TLS setup by reusing a connection.
+    pub fn reused(&self) -> u64 {
+        self.reused.load(Ordering::Relaxed)
     }
 
     /// Addresses of `host` that actually accept a TCP connection right now, so fan-out never pins a
@@ -206,14 +360,20 @@ impl Client {
         self.get_via(url, range, None).await
     }
 
-    /// Same, but pinned to one address: the Host header and TLS SNI still use the URL's host, so a
-    /// CDN's several edge addresses can be used in parallel (`--fan-out`).
-    pub async fn get_via(&self, url: &Url, range: Option<(u64, u64)>, addr: Option<IpAddr>) -> Result<Response> {
+    /// Like `get_via`, but hands a connection in and takes it back: the caller's next request for
+    /// another segment reuses it instead of paying for TCP and TLS again. Redirects are handled here
+    /// because following one means the connection may have to move to another host.
+    pub async fn get_reusing(
+        &self,
+        url: &Url,
+        range: Option<(u64, u64)>,
+        addr: Option<IpAddr>,
+        slot: &mut Option<Conn>,
+    ) -> Result<Response> {
         let mut current = url.clone();
         for _ in 0..=self.cfg.max_redirects {
-            let resp = self.get_once(&current, range, addr).await?;
-            let redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
-            if !redirect {
+            let resp = self.request_any(&current, range, addr, slot).await?;
+            if !matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 return Ok(resp);
             }
             let Some(loc) = resp.header("location").map(str::to_string) else {
@@ -224,7 +384,43 @@ impl Client {
         Err(Error::Protocol("too many redirects".into()))
     }
 
-    async fn get_once(&self, url: &Url, range: Option<(u64, u64)>, addr: Option<IpAddr>) -> Result<Response> {
+    /// One request: on the caller's connection if it is still there, otherwise on a fresh one.
+    async fn request_any(
+        &self,
+        url: &Url,
+        range: Option<(u64, u64)>,
+        addr: Option<IpAddr>,
+        slot: &mut Option<Conn>,
+    ) -> Result<Response> {
+        if !self.cfg.keep_alive {
+            *slot = None;
+        }
+        if let Some(reused) = slot.take() {
+            let served = reused.served();
+            match reused.get(url, range, &self.cfg).await {
+                Ok(resp) => {
+                    trace!("reused a connection that had served {served} request(s)");
+                    self.reused.fetch_add(1, Ordering::Relaxed);
+                    return Ok(resp);
+                }
+                // Servers close idle connections without warning: that is a stale socket, not a
+                // failed download, so open a new one and say nothing to the caller.
+                Err(e) => trace!("reused connection failed ({e}), opening a new one"),
+            }
+        }
+        let fresh = self.open(url, addr).await?;
+        fresh.get(url, range, &self.cfg).await
+    }
+
+    /// Same, but pinned to one address: the Host header and TLS SNI still use the URL's host, so a
+    /// CDN's several edge addresses can be used in parallel (`--fan-out`).
+    pub async fn get_via(&self, url: &Url, range: Option<(u64, u64)>, addr: Option<IpAddr>) -> Result<Response> {
+        let mut slot = None;
+        self.get_reusing(url, range, addr, &mut slot).await
+    }
+
+    /// Opens a connection for `url`, ready to carry requests. Reuse it with `Conn::get`.
+    pub async fn open(&self, url: &Url, addr: Option<IpAddr>) -> Result<Conn> {
         let host = url.host_str().ok_or_else(|| Error::Protocol("url has no host".into()))?.to_string();
         let tls = url.scheme() == "https";
         let port = url.port_or_known_default().unwrap_or(if tls { 443 } else { 80 });
@@ -232,7 +428,7 @@ impl Client {
         trace!("connecting {host}:{port} tls={tls}");
         let tcp = self.connect(&host, port, addr).await?;
         trace!("tcp up, tls handshake");
-        let stream: Box<dyn AsyncStream> = if tls {
+        let io: Box<dyn AsyncStream> = if tls {
             let name = rustls::pki_types::ServerName::try_from(host.clone())
                 .map_err(|e| Error::Tls(format!("{e}")))?;
             let tls_stream = self
@@ -244,92 +440,7 @@ impl Client {
         } else {
             Box::new(tcp)
         };
-
-        let mut path = url.path().to_string();
-        if path.is_empty() {
-            path.push('/');
-        }
-        if let Some(q) = url.query() {
-            path.push('?');
-            path.push_str(q);
-        }
-
-        let mut req = String::with_capacity(512);
-        req.push_str(&format!("GET {path} HTTP/1.1\r\n"));
-        req.push_str(&format!("Host: {host}\r\n"));
-        req.push_str(&format!("User-Agent: {}\r\n", self.cfg.user_agent));
-        req.push_str("Accept: */*\r\n");
-        req.push_str("Accept-Encoding: identity\r\n");
-        req.push_str("Connection: close\r\n");
-        if let Some((start, end)) = range {
-            req.push_str(&format!("Range: bytes={start}-{end}\r\n"));
-        }
-        for (name, value) in &self.cfg.extra_headers {
-            match name.to_ascii_lowercase().as_str() {
-                // We own these: letting them be overridden would corrupt the transfer.
-                "host" | "range" | "connection" | "content-length" | "accept-encoding" => continue,
-                _ => req.push_str(&format!("{name}: {value}\r\n")),
-            }
-        }
-        req.push_str("\r\n");
-
-        trace!("sending request {path}");
-        let (mut rd, mut wr) = tokio::io::split(stream);
-        wr.write_all(req.as_bytes()).await?;
-        wr.flush().await?;
-
-        // Read the head, then hand the rest (usually the first body bytes) to the Body.
-        let mut buf = Vec::with_capacity(16 * 1024);
-        let head_end = loop {
-            let mut chunk = [0u8; 16 * 1024];
-            let n = tokio::time::timeout(self.cfg.read_timeout, rd.read(&mut chunk))
-                .await
-                .map_err(|_| Error::Protocol("timeout while reading response head".into()))??;
-            if n == 0 {
-                return Err(Error::Protocol("connection closed before response head".into()));
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = find_head_end(&buf) {
-                break pos;
-            }
-            if buf.len() > MAX_HEAD {
-                return Err(Error::Protocol("response head too large".into()));
-            }
-        };
-
-        trace!("head read: {} bytes", buf.len());
-        let mut hdrs = [httparse::EMPTY_HEADER; 96];
-        let mut parsed = httparse::Response::new(&mut hdrs);
-        let consumed = match parsed.parse(&buf)? {
-            httparse::Status::Complete(n) => n,
-            httparse::Status::Partial => return Err(Error::Protocol("incomplete response head".into())),
-        };
-        debug_assert!(consumed <= head_end + 4);
-
-        let status = parsed.code.ok_or_else(|| Error::Protocol("missing status".into()))?;
-        let mut headers = HashMap::with_capacity(parsed.headers.len());
-        for h in parsed.headers.iter() {
-            headers.insert(h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).trim().to_string());
-        }
-
-        let remaining = if headers.get("transfer-encoding").map(|v| v.contains("chunked")).unwrap_or(false) {
-            None
-        } else {
-            headers.get("content-length").and_then(|v| v.parse::<u64>().ok())
-        };
-
-        Ok(Response {
-            status,
-            final_url: url.clone(),
-            headers,
-            body: Body {
-                io: rd,
-                pending: buf[consumed..].to_vec(),
-                pending_pos: 0,
-                remaining,
-                read_timeout: self.cfg.read_timeout,
-            },
-        })
+        Ok(Conn { io, host, port, tls, read_timeout: self.cfg.read_timeout, served: 0 })
     }
 
     /// Connects to the first address that answers, without waiting out a dead one.

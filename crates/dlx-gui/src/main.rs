@@ -61,6 +61,7 @@ fn spawn_engine(cli: &Cli, connections: usize, max_connections: usize) -> Engine
         min_split: 1 << 20,
         hedge_min_remaining: 4 << 20,
         hedge_max_bytes: 4 << 20,
+        keep_alive: true,
         fan_out: false,
         force: true,
         retries: 3,
