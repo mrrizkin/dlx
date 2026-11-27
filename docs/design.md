@@ -114,12 +114,29 @@ first packet. On a LAN it changes nothing, which is why it stays opt-in (`--rcvb
 Happy Eyeballs (`fastFallback` equivalent) is implemented as staggered `connect`s, so a dead IPv6
 address costs 250 ms instead of a connection timeout.
 
-## 10. Where the next wins are
+## 10. Rate limits are a signal about the connection count
 
-1. `io_uring` writer with registered buffers and multishot reads: worth measuring above ~5 Gbit/s.
+A `429`/`503` is not a transient segment failure: it means "you are asking for too much, from this
+IP". Retrying harder is exactly wrong. `dlx` therefore treats it as control input: cut the target to
+¾, refuse to grow this epoch, and wait the server's own `Retry-After` (capped at 300 s) instead of
+the usual jittered backoff. A throttle epoch overrides AIMD's own measurement, because the server
+knows about limits the client cannot see.
+
+## 11. Fan-out must be verified, not assumed
+
+`--fan-out` pins one segment per address from the host's A/AAAA set, keeping the `Host` header and TLS
+SNI untouched. The first version pinned whatever DNS returned — and immediately died on a v4-only
+network, because the CDN's first two records were IPv6. Addresses are now filtered by a 2 s TCP
+connect before use, fan-out is disabled when fewer than two survive, and a pinned connect that fails
+mid-download falls back to normal resolution instead of failing the segment.
+
+## 12. Where the next wins are
+
+1. `io_uring` writer with registered buffers and multishot reads: worth measuring above ~5 Gbit/s;
+   Linux-only, which is now the only platform this targets.
 2. `kTLS` + `splice`: genuinely zero-copy receive for HTTPS, at the cost of kernel/cipher
    compatibility and a pipe in the middle.
 3. Multi-IP fan-out: resolve all A/AAAA records and spread segments over the CDN's edge addresses,
    the one per-connection cap that connection count alone cannot beat.
 4. HLS/DASH: the same scheduler over a segment list instead of byte ranges.
-5. Windows: IOCP + Registered I/O as the disk/network backend, since `io_uring` does not exist there.
+5. HTTP `CONNECT` proxy support: the remaining common network requirement after auth headers.

@@ -118,6 +118,12 @@ pub struct Options {
     /// Bytes between fsyncs of the output file.
     pub sync_every: u64,
     pub user_agent: Option<String>,
+    /// Extra request headers: `Authorization`, `Cookie`, `Referer`, ...
+    pub headers: Vec<(String, String)>,
+    /// Spread segments over the distinct addresses the host resolves to (CDN edge addresses).
+    pub fan_out: bool,
+    /// Overwrite an existing output file instead of refusing.
+    pub force: bool,
     pub retries: u32,
 }
 
@@ -135,6 +141,9 @@ impl Default for Options {
             read_timeout: Duration::from_secs(20),
             sync_every: 256 << 20,
             user_agent: None,
+            headers: Vec::new(),
+            fan_out: false,
+            force: false,
             retries: 3,
         }
     }
@@ -269,6 +278,11 @@ pub(crate) struct Shared {
     last_speed: AtomicU64,
     stats: Stats,
     next_id: AtomicU32,
+    /// Distinct addresses for fan-out, empty when disabled or unresolvable.
+    addrs: Vec<std::net::IpAddr>,
+    /// Set when the server answered 429/503: AIMD must not grow this epoch, it must back off.
+    throttled: AtomicBool,
+    throttle_until: Mutex<Option<Instant>>,
     cancel: watch::Receiver<bool>,
     max_connections: Arc<AtomicUsize>,
     max_hedges: Arc<AtomicUsize>,
@@ -380,6 +394,7 @@ pub async fn run(
     if let Some(ua) = &opts.user_agent {
         cfg.user_agent = ua.clone();
     }
+    cfg.extra_headers = opts.headers.clone();
     let client = Arc::new(Client::new(cfg)?);
 
     emit(&progress, Snapshot {
@@ -418,6 +433,10 @@ pub async fn run(
     #[allow(unused_assignments)]
     let mut segs: Vec<(u64, u64)> = Vec::new();
     let resumed = if opts.resume { try_resume(&output, &probe, resumable) } else { None };
+    // Overwrite protection: only a genuine resume may touch a file that already has its final name.
+    if resumed.is_none() && !opts.force && output.exists() {
+        return Err(Error::Protocol(format!("{} already exists (pass --force)", output.display())));
+    }
     match (&resumed, total) {
         (Some(saved), Some(size)) => {
             resumed_from = saved.covered();
@@ -475,6 +494,21 @@ pub async fn run(
         writer.synced.store(resumed_from, Ordering::Relaxed);
     }
 
+    // Only reachable addresses are worth pinning segments to.
+    let fan_out_addrs = if opts.fan_out {
+        let host = probe.url.host_str().unwrap_or_default().to_string();
+        let port = probe.url.port_or_known_default().unwrap_or(443);
+        let addrs = client.reachable(&host, port, Duration::from_secs(2)).await;
+        if addrs.len() > 1 {
+            trace!("fan-out over {} addresses", addrs.len());
+        } else {
+            trace!("fan-out useless: {} reachable address(es)", addrs.len());
+        }
+        if addrs.len() > 1 { addrs } else { Vec::new() }
+    } else {
+        Vec::new()
+    };
+
     let sh_target = handle.target.clone();
     sh_target.store(start_conns, Ordering::Relaxed);
     let sh = Arc::new(Shared {
@@ -492,6 +526,9 @@ pub async fn run(
         last_speed: AtomicU64::new(0),
         stats: Stats::default(),
         next_id: AtomicU32::new(0),
+        addrs: fan_out_addrs,
+        throttled: AtomicBool::new(false),
+        throttle_until: Mutex::new(None),
         cancel: cancel.clone(),
         max_connections: handle.max_connections.clone(),
         max_hedges: handle.hedges.clone(),
@@ -735,7 +772,7 @@ async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: 
                 }
                 seg.rate.lock().unwrap().reset();
             }
-            Outcome::Retry(why) => {
+            Outcome::Retry { why, after } => {
                 let n = seg.retries.fetch_add(1, Ordering::Relaxed) + 1;
                 sh.stats.retries.fetch_add(1, Ordering::Relaxed);
                 if n > 3 {
@@ -743,8 +780,9 @@ async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: 
                     seg.finished.store(true, Ordering::Relaxed);
                     continue;
                 }
-                // Jittered exponential backoff, interruptible by a pause.
-                let wait = Duration::from_millis(400 * (1 << (n - 1).min(4)) + (n as u64 * 137 % 300));
+                // Jittered exponential backoff, interruptible by a pause; `Retry-After` wins.
+                let backoff = Duration::from_millis(400 * (1 << (n - 1).min(4)) + (n as u64 * 137 % 300));
+                let wait = after.map(|d| d.max(backoff)).unwrap_or(backoff);
                 let mut cancel = sh.cancel.clone();
                 tokio::select! {
                     _ = tokio::time::sleep(wait) => {}
@@ -762,7 +800,8 @@ async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: 
 
 enum Outcome {
     Done,
-    Retry(String),
+    /// Retry this segment, possibly after the server asked us to wait.
+    Retry { why: String, after: Option<Duration> },
     Failed(String),
 }
 
@@ -781,10 +820,16 @@ async fn stream_segment(
     }
 
     let range = if sh.resumable { Some((from, end - 1)) } else { None };
+    let pinned = if sh.addrs.is_empty() {
+        None
+    } else {
+        // One edge address per segment, so the total is the sum of N caps, not one cap shared.
+        Some(sh.addrs[(seg.id as usize) % sh.addrs.len()])
+    };
     let mut cancel = sh.cancel.clone();
     // A pause must not wait for the network: the in-flight request is dropped with it.
     let Some(request) = (tokio::select! {
-        r = client.get(url, range) => Some(r),
+        r = client.get_via(url, range, pinned) => Some(r),
         _ = cancel.changed() => None,
     }) else {
         return Outcome::Done;
@@ -795,7 +840,7 @@ async fn stream_segment(
             if let Error::Status(code) = &e {
                 sh.stats.note_status(*code);
             }
-            return Outcome::Retry(format!("connect: {e}"));
+            return Outcome::Retry { why: format!("connect: {e}"), after: None };
         }
     };
     sh.stats.attempts.fetch_add(1, Ordering::Relaxed);
@@ -804,8 +849,20 @@ async fn stream_segment(
     if resp.status == 416 {
         return Outcome::Done;
     }
+    if matches!(resp.status, 429 | 503) {
+        // A rate limit is a signal about the *connection count*, not about this segment: back off
+        // the target and honour the server's own delay instead of hammering it.
+        let after = resp.header("retry-after").and_then(parse_retry_after);
+        let target = sh.target.load(Ordering::Relaxed);
+        sh.target.store((target * 3 / 4).max(1), Ordering::Relaxed);
+        sh.throttled.store(true, Ordering::Relaxed);
+        if let Some(d) = after {
+            *sh.throttle_until.lock().unwrap() = Some(Instant::now() + d);
+        }
+        return Outcome::Retry { why: format!("rate limited ({})", resp.status), after };
+    }
     if resp.status != 206 && resp.status != 200 {
-        return Outcome::Retry(format!("server answered {}", resp.status));
+        return Outcome::Retry { why: format!("server answered {}", resp.status), after: None };
     }
     if sh.resumable && resp.status == 200 {
         // The server ignored the range: writing this at our offset would corrupt the file.
@@ -830,12 +887,12 @@ async fn stream_segment(
         } {
             Ok(n) => n,
             Err(e) => {
-                return Outcome::Retry(format!("read: {e}"));
+                return Outcome::Retry { why: format!("read: {e}"), after: None };
             }
         };
         if n == 0 {
             if sh.resumable && seg.remaining() > 0 {
-                return Outcome::Retry("connection closed early".to_string());
+                return Outcome::Retry { why: "connection closed early".to_string(), after: None };
             }
             seg.finished.store(true, Ordering::Relaxed);
             return Outcome::Done;
@@ -871,6 +928,13 @@ fn aimd(sh: &Shared, speed: f64, last_speed: f64, history: &mut Aimd, max: usize
     let target = sh.target.load(Ordering::Relaxed);
     let active = sh.active.load(Ordering::Relaxed);
 
+    if sh.throttled.swap(false, Ordering::Relaxed) {
+        // The server told us to slow down. Trust it over our own measurement.
+        sh.target.store((target * 3 / 4).max(1), Ordering::Relaxed);
+        history.up = 0;
+        history.down = 0;
+        return;
+    }
     if last_speed <= 0.0 || speed <= 0.0 {
         return;
     }
@@ -983,6 +1047,12 @@ fn open_segments(sh: &Shared) -> usize {
         .iter()
         .filter(|s| !s.finished.load(Ordering::Relaxed) && s.remaining() > 0)
         .count()
+}
+
+/// `Retry-After` is either delta-seconds or an HTTP date; we only act on the numeric form.
+fn parse_retry_after(value: &str) -> Option<Duration> {
+    let secs: u64 = value.trim().parse().ok()?;
+    Some(Duration::from_secs(secs.min(300)))
 }
 
 fn seg_views(sh: &Shared) -> Vec<SegView> {

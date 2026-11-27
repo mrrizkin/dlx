@@ -48,6 +48,9 @@ fn options(cli: &Cli) -> Options {
         read_timeout: Duration::from_secs(20),
         sync_every: 256 << 20,
         user_agent: None,
+        headers: Vec::new(),
+        fan_out: false,
+        force: true,
         retries: 3,
     }
 }

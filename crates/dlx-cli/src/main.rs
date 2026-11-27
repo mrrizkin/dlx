@@ -45,6 +45,18 @@ struct Cli {
     #[arg(long)]
     no_resume: bool,
 
+    /// Extra request header, repeatable, e.g. -H 'Authorization: Bearer t'
+    #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
+    header: Vec<String>,
+
+    /// Spread segments over the host's distinct addresses (CDN edge addresses)
+    #[arg(long)]
+    fan_out: bool,
+
+    /// Overwrite an existing output file
+    #[arg(long)]
+    force: bool,
+
     /// Read timeout, seconds
     #[arg(long, default_value_t = 20)]
     read_timeout: u64,
@@ -122,6 +134,20 @@ fn fmt_eta(d: Option<Duration>) -> String {
     }
 }
 
+/// `-H 'Name: value'` -> (name, value). A malformed entry is a hard error, not a silent skip.
+fn parse_headers(raw: &[String]) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        match item.split_once(':') {
+            Some((name, value)) if !name.trim().is_empty() => {
+                out.push((name.trim().to_string(), value.trim().to_string()))
+            }
+            _ => eprintln!("ignoring malformed header (need 'Name: value'): {item}"),
+        }
+    }
+    out
+}
+
 fn options_from(cli: &Cli, url: String) -> Options {
     Options {
         url,
@@ -135,6 +161,9 @@ fn options_from(cli: &Cli, url: String) -> Options {
         read_timeout: Duration::from_secs(cli.read_timeout.max(1)),
         sync_every: cli.sync_every.max(1 << 20) as u64,
         user_agent: None,
+        headers: parse_headers(&cli.header),
+        fan_out: cli.fan_out,
+        force: cli.force,
         retries: 3,
     }
 }

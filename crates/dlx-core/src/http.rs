@@ -40,6 +40,8 @@ pub struct ClientConfig {
     /// `SO_RCVBUF` requested before `connect`. `None` leaves the kernel's autotuning alone.
     pub rcvbuf: Option<usize>,
     pub max_redirects: usize,
+    /// Sent with every request: auth, cookies, referer. `Host`, `Range` and `Connection` are ours.
+    pub extra_headers: Vec<(String, String)>,
     /// Stagger between connection attempts to different addresses (RFC 8305 style).
     pub happy_eyeballs_step: Duration,
 }
@@ -52,6 +54,7 @@ impl Default for ClientConfig {
             read_timeout: Duration::from_secs(20),
             rcvbuf: None,
             max_redirects: 10,
+            extra_headers: Vec::new(),
             happy_eyeballs_step: Duration::from_millis(250),
         }
     }
@@ -160,6 +163,32 @@ impl Client {
         &self.cfg
     }
 
+    /// Addresses of `host` that actually accept a TCP connection right now, so fan-out never pins a
+    /// segment to a dead (typically IPv6-on-an-IPv4-only-network) address.
+    pub async fn reachable(&self, host: &str, port: u16, timeout: Duration) -> Vec<IpAddr> {
+        let addrs = match self.resolve(host, port).await {
+            Ok(a) => a,
+            Err(_) => return Vec::new(),
+        };
+        let mut set = tokio::task::JoinSet::new();
+        for ip in distinct(&addrs) {
+            set.spawn(async move {
+                let ok = tokio::time::timeout(timeout, TcpStream::connect((ip, port)))
+                    .await
+                    .map(|r| r.is_ok())
+                    .unwrap_or(false);
+                (ip, ok)
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((ip, true)) = joined {
+                out.push(ip);
+            }
+        }
+        out
+    }
+
     /// Resolves every address of the host, in the order the resolver returned them.
     pub async fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>> {
         let addrs = tokio::net::lookup_host((host, port))
@@ -170,9 +199,15 @@ impl Client {
 
     /// GETs `url`, following redirects. `range` is inclusive on both ends.
     pub async fn get(&self, url: &Url, range: Option<(u64, u64)>) -> Result<Response> {
+        self.get_via(url, range, None).await
+    }
+
+    /// Same, but pinned to one address: the Host header and TLS SNI still use the URL's host, so a
+    /// CDN's several edge addresses can be used in parallel (`--fan-out`).
+    pub async fn get_via(&self, url: &Url, range: Option<(u64, u64)>, addr: Option<IpAddr>) -> Result<Response> {
         let mut current = url.clone();
         for _ in 0..=self.cfg.max_redirects {
-            let resp = self.get_once(&current, range).await?;
+            let resp = self.get_once(&current, range, addr).await?;
             let redirect = matches!(resp.status, 301 | 302 | 303 | 307 | 308);
             if !redirect {
                 return Ok(resp);
@@ -185,13 +220,13 @@ impl Client {
         Err(Error::Protocol("too many redirects".into()))
     }
 
-    async fn get_once(&self, url: &Url, range: Option<(u64, u64)>) -> Result<Response> {
+    async fn get_once(&self, url: &Url, range: Option<(u64, u64)>, addr: Option<IpAddr>) -> Result<Response> {
         let host = url.host_str().ok_or_else(|| Error::Protocol("url has no host".into()))?.to_string();
         let tls = url.scheme() == "https";
         let port = url.port_or_known_default().unwrap_or(if tls { 443 } else { 80 });
 
         trace!("connecting {host}:{port} tls={tls}");
-        let tcp = self.connect(&host, port).await?;
+        let tcp = self.connect(&host, port, addr).await?;
         trace!("tcp up, tls handshake");
         let stream: Box<dyn AsyncStream> = if tls {
             let name = rustls::pki_types::ServerName::try_from(host.clone())
@@ -224,6 +259,13 @@ impl Client {
         req.push_str("Connection: close\r\n");
         if let Some((start, end)) = range {
             req.push_str(&format!("Range: bytes={start}-{end}\r\n"));
+        }
+        for (name, value) in &self.cfg.extra_headers {
+            match name.to_ascii_lowercase().as_str() {
+                // We own these: letting them be overridden would corrupt the transfer.
+                "host" | "range" | "connection" | "content-length" | "accept-encoding" => continue,
+                _ => req.push_str(&format!("{name}: {value}\r\n")),
+            }
         }
         req.push_str("\r\n");
 
@@ -287,7 +329,16 @@ impl Client {
     }
 
     /// Connects to the first address that answers, without waiting out a dead one.
-    async fn connect(&self, host: &str, port: u16) -> Result<TcpStream> {
+    async fn connect(&self, host: &str, port: u16, pinned: Option<IpAddr>) -> Result<TcpStream> {
+        if let Some(ip) = pinned {
+            let addr = SocketAddr::new(ip, port);
+            match connect_one(addr, self.cfg.rcvbuf, self.cfg.connect_timeout).await {
+                Ok(stream) => return Ok(stream),
+                // A CDN edge can go away mid-download; fall back to whatever answers instead of
+                // failing the segment just because its pinned address died.
+                Err(e) => trace!("pinned {ip} failed ({e}), falling back to resolution"),
+            }
+        }
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
             .await
             .map_err(|e| Error::Connect(format!("resolve {host}: {e}")))?
@@ -346,6 +397,17 @@ async fn connect_one(addr: SocketAddr, rcvbuf: Option<usize>, timeout: Duration)
     })
     .await
     .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?
+}
+
+/// Unique addresses, preserving order.
+pub fn distinct(addrs: &[IpAddr]) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = Vec::with_capacity(addrs.len());
+    for a in addrs {
+        if !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out
 }
 
 fn find_head_end(buf: &[u8]) -> Option<usize> {

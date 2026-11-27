@@ -30,6 +30,8 @@ IDM have done for years.
 | Write path | positional writes, fsync every 8 MB | per-part files, assembled at the end | **single writer thread, batched `pwritev`, fsync every 256 MiB** |
 | Progress publish path | lock per 64 KiB per chunk | n/a | **lock-free counters; the UI never blocks the engine** |
 | Resume source of truth | synced state | saved positions | **sidecar written only after `fsync`** |
+| Rate limits (`429`/`Retry-After`) | ignored | ignored | **honoured, and the connection count backs off** |
+| CDN edge addresses | one | one | **`--fan-out`: one segment per reachable address** |
 
 ## Measured
 
@@ -68,6 +70,7 @@ constant that current `libc` no longer defines. `vendor/xattr` is a one-line loc
 
 ```
 dlx <URL> [-o FILE] [-x CONNECTIONS] [--max-connections N] [--hedge N] [--rcvbuf 8M]
+          [-H 'Name: value']... [--fan-out] [--force]
           [--no-adaptive] [--no-resume] [--read-timeout SECS] [--sync-every 256M] [-q]
 dlx bench <URL> [--sweep 1,2,4,8,16] [--sample-mib 64] [--keep]
 ```
@@ -76,7 +79,14 @@ dlx bench <URL> [--sweep 1,2,4,8,16] [--sample-mib 64] [--keep]
   immediate: in-flight requests are dropped, not waited out.
 - `--rcvbuf 8M` sets `SO_RCVBUF` before `connect` (best effort; the kernel clamps to
   `net.core.rmem_max`). Worth trying on high bandwidth × high RTT links.
+- `-H 'Authorization: Bearer ...'` (repeatable) sends extra headers: auth, cookies, referer.
+- `--fan-out` spreads segments over the host's distinct addresses that actually accept a TCP
+  connection, so a CDN's per-connection cap is paid per edge, not once.
+- `--force` overwrites an existing output file. Without it, an existing file is a hard error
+  (a paused download still resumes, because it resumes into its own `.dlx.part`).
 - `--no-adaptive` pins the connection count, which is what you want when benchmarking.
+- A `429`/`503` with `Retry-After` is honoured and cuts the connection target, instead of being
+  retried harder.
 
 ## TUI
 
@@ -121,11 +131,31 @@ The supervisor loop owns the clock:
 
 Details and the reasoning behind each choice: [`docs/design.md`](docs/design.md).
 
+## Platform
+
+**Linux only** (developed and tested on Linux/x11). It relies on `pwritev`, `posix_fallocate` and
+`/proc`-friendly assumptions; macOS would mostly work but is untested, Windows would need an
+IOCP/Registered-I/O backend instead of `pwritev`. Being Linux-only is deliberate: it leaves
+`io_uring`, `kTLS` and `splice` on the table without cross-platform compromises.
+
+## Tests
+
+```bash
+cargo test                       # 7 unit tests + 11 end-to-end tests
+cargo test -p dlx-core --test engine   # the end-to-end set alone
+```
+
+The end-to-end suite runs a real local HTTP server thread and drives the real engine over TCP:
+ranged download byte-exactness, single connection, server without range support, `429` retry,
+dropped connection mid-segment, redirect, forwarded `Authorization`, pinned-address fan-out path,
+overwrite protection, pause-then-resume, and 404 handling.
+
 ## Status
 
-Working: HTTP/1.1 ranged downloads, resume, AIMD, hedging, pause/resume, CLI/TUI/GUI, benchmark sweep.
+Working: HTTP/1.1 ranged downloads, resume, AIMD with rate-limit backoff, hedging, fan-out,
+extra headers, pause/resume, CLI/TUI/GUI, benchmark sweep, end-to-end tests.
 
-Not yet: `io_uring` write path (the current batched `pwritev` is within a few percent at gigabit
-speed), multi-IP fan-out, HLS/DASH, Windows IOCP backend.
+Not yet: `io_uring` write path (batched `pwritev` is within a few percent at gigabit speed),
+HLS/DASH, browser integration, HTTP proxy, checksum verification, multi-file queue.
 
 Only download what you are allowed to download.
