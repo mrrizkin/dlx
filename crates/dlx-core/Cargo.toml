@@ -1,0 +1,23 @@
+[package]
+name = "dlx-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Segmented, adaptive multi-connection HTTP download engine"
+
+[dev-dependencies]
+url = { workspace = true }
+
+[dependencies]
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+webpki-roots = { workspace = true }
+httparse = { workspace = true }
+url = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true }
+socket2 = { workspace = true }

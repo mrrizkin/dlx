@@ -1,0 +1,125 @@
+# dlx design notes
+
+Every decision here exists because of a measured problem, not a preference. They are written down so
+the next change can argue with the reason, not just the code.
+
+## 1. Nothing in this program makes the network faster
+
+A download's ceiling is set by the bottleneck link, the server's per-connection policy, and the
+path's loss/latency. `dlx` cannot raise any of those. What it can do is stop *wasting* the ceiling:
+
+- TCP slow start: parallel connections overlap their ramp-up instead of serializing it.
+- Congestion loss: with N connections, one bad stream costs 1/N of throughput, not all of it.
+- Server-side fair sharing per connection: N connections get N shares.
+- Head-of-line stalls: a slow segment is hedged, not waited on.
+
+The corollary matters for expectations: on a host that already gives a full-speed single stream,
+`dlx` will be within a few percent of `curl`. Run `dlx bench` before believing anything.
+
+## 2. Why HTTP/1.1 and N connections instead of HTTP/2
+
+HTTP/2 multiplexes all streams over one TCP connection: one congestion window, one flow-control
+window, and TCP head-of-line blocking under loss. That is exactly the shape a segmented download
+tries to escape. XDM forces HTTP/1.1 for the same reason. `dlx` does too (`Client::get_once`), and
+pays for it with one TLS handshake per connection — amortized over a whole segment.
+
+HTTP/3 is the interesting exception (independent loss recovery per stream), but it needs a QUIC
+stack and per-stream flow control tuning; it is a later project, not a flag.
+
+## 3. Range requests, one per segment, reusing the connection
+
+Each worker issues **one** `GET` with `Range: bytes=start+done..end-1` and streams it to completion.
+Windowed re-requests (1 MiB per request) would give finer-grained work stealing but cost a round trip
+per window: at 20 MiB/s that is several requests per second per connection, and each one restarts
+slow start.
+
+Splitting is **suffix-only**: to split a segment, its `end` moves back and a new segment covers the
+tail. A reader that is already streaming keeps its original response but stops at the new boundary,
+so no response ever has to be revised behind a live connection. The bytes the server still sends past
+the boundary are discarded — a few hundred KiB per split, which is cheaper than a re-request.
+
+## 4. One writer thread, batched positional writes
+
+Network tasks never touch the file system directly. They hand `(offset, bytes)` to a single writer
+thread through a bounded channel (64 × 256 KiB ≈ 16 MiB of slack), which:
+
+- drains the queue and writes contiguous runs with a single `pwritev` (up to 32 iovecs = 8 MiB per
+  syscall), falling back to `write_all_at` for out-of-order arrivals;
+- preallocates the file with `posix_fallocate`, so extents are contiguous and no allocation stall
+  lands in the write path;
+- `fsync`s every 256 MiB and on pause/close, never every few MiB.
+
+Why not let each connection write? Because a slow `write` blocks that connection's `read`, the kernel
+receive buffer fills, and the stream is throttled — a disk stall becomes a network stall. Why not
+`io_uring` yet? At gigabit speed the write path costs a few percent of one core; batching already
+removes most of the syscall cost. `io_uring` pays off at ≥5 Gbit/s or with many concurrent downloads,
+which is a measurement to make, not a rewrite to assume. (XDM's own comments report that an
+`AsynchronousFileChannel` cost them +47% CPU versus a shared `FileChannel`.)
+
+`pwritev` needs the offsets, and out-of-order segments are normal here, so the writer respects file
+position rather than append order. That also makes hedged duplicate writes harmless: both copies
+write identical bytes at identical offsets.
+
+## 5. Adaptive connections (AIMD), not a fixed number
+
+A fixed 8 is wrong for half the internet: some hosts cap per connection (8 wins big), others cap per
+IP (8 connections get the same total, or a 429). `dlx` starts at the requested count, pre-splits to
+it, then every 2 seconds:
+
+- throughput up ≥3% and target < ceiling → `target += 1`;
+- throughput down ≥10% → `target = max(1, target * 3/4)`.
+
+Workers retire by themselves when there are more of them than the target; the supervisor spawns more
+when there are fewer. The TUI's `+`/`-` move the ceiling live, so the controller's behaviour is
+observable instead of magic.
+
+## 6. Hedging instead of tail racing
+
+XDM races only tails below 256 KiB (too small to split). `dlx` hedges any segment whose EWMA rate is
+under half the median of the busy segments, up to a 4 MiB tail, with a budget of concurrent hedges.
+The hedge writes to the same offsets; the segment's reader stops at the hedge boundary once it is in,
+and the response is abandoned. Cost: a few MiB of extra traffic per slow segment. Gain: the tail of
+the rate distribution stops setting the completion time.
+
+Resume treats the two as separate spans (frontier, and the hedged suffix), so a crash between them
+only costs re-fetching the gap.
+
+## 7. Resume is only as good as the fsync
+
+The sidecar (`<output>.dlx.json`) is written **after** `writer.sync()` returns, so every span it lists
+is on stable storage. On load, spans are merged, validated against the probe (size, and ETag or
+Last-Modified when both sides have one), and the gaps become the new segment table. A part file that
+is missing or shorter than the expected size means start over, never "resume into a different file".
+
+Downloads write to `<output>.dlx.part` and are renamed on completion, so a half-finished file never
+appears under the final name.
+
+## 8. Locks: never in the progress path
+
+The first version locked a `Mutex<Stats>` to publish a snapshot; under load, workers contending on
+that same lock stalled the supervisor, and the whole download froze with data sitting unread in the
+kernel's receive buffers. Everything a UI reads is now either an `AtomicU64` or an `Arc<Snapshot>`
+published through a `watch` channel, and the speed meter is only ever `try_lock`ed (falling back to
+the last value). Lesson: in a download engine, any lock that both the I/O tasks and the display path
+touch is a stall waiting for a slow disk or a slow reader.
+
+## 9. Socket options are not cosmetic
+
+`SO_RCVBUF` must be set before `connect`, because the window scale factor is negotiated in the SYN.
+That is why the connect path builds the socket with `socket2` in a blocking helper (`spawn_blocking`)
+rather than using `TcpStream::connect`: with a 32 MiB receive buffer and autotuning disabled
+(`net.ipv4.tcp_moderate_rcvbuf=0`), a 10 Gbit/s × 200 ms path stops being window-limited from the
+first packet. On a LAN it changes nothing, which is why it stays opt-in (`--rcvbuf`).
+
+Happy Eyeballs (`fastFallback` equivalent) is implemented as staggered `connect`s, so a dead IPv6
+address costs 250 ms instead of a connection timeout.
+
+## 10. Where the next wins are
+
+1. `io_uring` writer with registered buffers and multishot reads: worth measuring above ~5 Gbit/s.
+2. `kTLS` + `splice`: genuinely zero-copy receive for HTTPS, at the cost of kernel/cipher
+   compatibility and a pipe in the middle.
+3. Multi-IP fan-out: resolve all A/AAAA records and spread segments over the CDN's edge addresses,
+   the one per-connection cap that connection count alone cannot beat.
+4. HLS/DASH: the same scheduler over a segment list instead of byte ranges.
+5. Windows: IOCP + Registered I/O as the disk/network backend, since `io_uring` does not exist there.

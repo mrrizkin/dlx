@@ -1,0 +1,1180 @@
+//! The engine: one download, N adaptive connections, one writer, resumable.
+//!
+//! Shape of the thing:
+//!
+//! * a **segment table** is the only shared state that changes shape; it is behind one short lock,
+//! * each **worker** claims one free segment, streams it with a single range request, and returns,
+//! * a **supervisor** loop owns the clock: it spawns/retires workers (AIMD on measured throughput),
+//!   splits the largest remaining segment, hedges slow ones, saves resume state and publishes
+//!   snapshots for the UIs,
+//! * a **writer** thread turns the connections' output into batched positional writes.
+//!
+//! Splitting is suffix-only (the tail half of the largest remaining span becomes a new segment),
+//! which is what makes it safe to shrink a segment under a reader that is already streaming it: the
+//! reader just stops earlier than its response would have ended.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use url::Url;
+
+use crate::http::{Client, ClientConfig};
+use crate::probe::Probe;
+use crate::speed::{Ewma, SpeedMeter};
+use crate::state::{self, SavedState, Span};
+use crate::writer::{self, Writer};
+use crate::{probe, Error, Result};
+
+/// A segment shorter than this is not worth another connection's setup cost.
+pub const MIN_SPLIT: u64 = 1 << 20;
+/// Never hedge a segment with less than this left: it is about to finish anyway.
+pub const HEDGE_MIN_REMAINING: u64 = 4 << 20;
+/// How much of a slow segment's tail a hedge fetches.
+pub const HEDGE_MAX_BYTES: u64 = 4 << 20;
+/// Read buffer per connection.
+pub const READ_BUF: usize = 256 * 1024;
+
+const SNAPSHOT_EVERY: Duration = Duration::from_millis(200);
+const EPOCH: Duration = Duration::from_secs(2);
+const SAVE_EVERY: Duration = Duration::from_secs(5);
+const RATE_WINDOW: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Probing,
+    Downloading,
+    Paused,
+    Completed,
+    Failed(String),
+}
+
+impl State {
+    pub fn is_running(&self) -> bool {
+        matches!(self, State::Probing | State::Downloading)
+    }
+}
+
+/// One segment as the UIs see it.
+#[derive(Clone, Debug)]
+pub struct SegView {
+    pub id: u32,
+    pub start: u64,
+    pub end: u64,
+    pub done: u64,
+    pub rate: f64,
+    pub hedged: bool,
+}
+
+/// Everything a UI needs, published ~5x per second.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub state: State,
+    pub url: String,
+    pub file: String,
+    pub total: Option<u64>,
+    pub written: u64,
+    pub speed: f64,
+    pub eta: Option<Duration>,
+    pub active: usize,
+    pub target: usize,
+    pub alive: usize,
+    pub hedges_active: usize,
+    pub retries: u64,
+    pub attempts: u64,
+    pub segments: Vec<SegView>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Report {
+    pub bytes: u64,
+    pub elapsed: Duration,
+    pub peak_connections: usize,
+    pub hedges: u64,
+    pub retries: u64,
+    pub attempts: u64,
+    pub statuses: Vec<(u16, u64)>,
+    pub resumed_from: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub url: String,
+    /// Final output path. Defaults to the server's file name in the current directory.
+    pub output: Option<std::path::PathBuf>,
+    /// Connections to start with.
+    pub connections: usize,
+    /// Upper bound the adaptive controller may grow to.
+    pub max_connections: usize,
+    pub adaptive: bool,
+    /// Maximum number of concurrent hedges.
+    pub hedges: usize,
+    /// `SO_RCVBUF` to request before connect.
+    pub rcvbuf: Option<usize>,
+    pub resume: bool,
+    pub read_timeout: Duration,
+    /// Bytes between fsyncs of the output file.
+    pub sync_every: u64,
+    pub user_agent: Option<String>,
+    pub retries: u32,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            output: None,
+            connections: 4,
+            max_connections: 16,
+            adaptive: true,
+            hedges: 2,
+            rcvbuf: None,
+            resume: true,
+            read_timeout: Duration::from_secs(20),
+            sync_every: 256 << 20,
+            user_agent: None,
+            retries: 3,
+        }
+    }
+}
+
+/// Control surface handed to the UIs.
+#[derive(Clone)]
+pub struct Handle {
+    pub(crate) cancel: watch::Sender<bool>,
+    /// Live adjustable, so a TUI can push the connection ceiling up or down mid-download.
+    pub max_connections: Arc<AtomicUsize>,
+    /// What the engine is aiming for right now; AIMD moves it, and so can a UI.
+    pub target: Arc<AtomicUsize>,
+    pub hedges: Arc<AtomicUsize>,
+}
+
+impl Handle {
+    pub fn pause(&self) {
+        let _ = self.cancel.send(true);
+    }
+
+    /// Moves the ceiling, and the target with it: pressing `+` in a UI should add connections now,
+    /// not wait for AIMD to decide.
+    pub fn set_max_connections(&self, n: usize) {
+        let n = n.clamp(1, 256);
+        self.max_connections.store(n, Ordering::Relaxed);
+        self.target.store(n, Ordering::Relaxed);
+    }
+
+    pub fn set_hedges(&self, n: usize) {
+        self.hedges.store(n.min(8), Ordering::Relaxed);
+    }
+}
+
+struct Seg {
+    id: u32,
+    start: u64,
+    /// Exclusive end. Shrinks when this segment's suffix is split off.
+    end: AtomicU64,
+    /// Contiguous bytes from `start` already handed to the writer.
+    done: AtomicU64,
+    /// `Some(offset)` once a hedge has the suffix `[offset, end)` on disk.
+    hedge_start: Mutex<Option<u64>>,
+    busy: AtomicBool,
+    finished: AtomicBool,
+    hedged: AtomicBool,
+    rate: Mutex<Ewma>,
+    retries: AtomicU32,
+}
+
+impl Seg {
+    fn new(id: u32, start: u64, end: u64) -> Self {
+        Self {
+            id,
+            start,
+            end: AtomicU64::new(end),
+            done: AtomicU64::new(0),
+            hedge_start: Mutex::new(None),
+            busy: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            hedged: AtomicBool::new(false),
+            rate: Mutex::new(Ewma::new(0.35)),
+            retries: AtomicU32::new(0),
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.end.load(Ordering::Relaxed)
+    }
+
+    /// Where this segment currently has to be read up to (a finished hedge shortens it).
+    fn eff_end(&self) -> u64 {
+        self.hedge_start.lock().unwrap().unwrap_or_else(|| self.end())
+    }
+
+    fn done(&self) -> u64 {
+        self.done.load(Ordering::Relaxed)
+    }
+
+    fn frontier(&self) -> u64 {
+        self.start + self.done()
+    }
+
+    fn remaining(&self) -> u64 {
+        self.eff_end().saturating_sub(self.frontier())
+    }
+
+    fn rate(&self) -> f64 {
+        self.rate.lock().unwrap().value()
+    }
+}
+
+#[derive(Default)]
+struct Stats {
+    attempts: AtomicU64,
+    retries: AtomicU64,
+    hedges: AtomicU64,
+    statuses: Mutex<std::collections::HashMap<u16, u64>>,
+    last_error: Mutex<Option<String>>,
+}
+
+impl Stats {
+    fn note_status(&self, code: u16) {
+        *self.statuses.lock().unwrap().entry(code).or_insert(0) += 1;
+    }
+
+    fn note_error(&self, err: String) {
+        *self.last_error.lock().unwrap() = Some(err);
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
+    }
+
+    fn statuses(&self) -> Vec<(u16, u64)> {
+        let mut v: Vec<(u16, u64)> = self.statuses.lock().unwrap().iter().map(|(k, v)| (*k, *v)).collect();
+        v.sort();
+        v
+    }
+}
+
+pub(crate) struct Shared {
+    segs: Mutex<Vec<Arc<Seg>>>,
+    total: Option<u64>,
+    resumable: bool,
+    target: Arc<AtomicUsize>,
+    alive: AtomicUsize,
+    active: AtomicUsize,
+    hedges_active: AtomicUsize,
+    fetched: AtomicU64,
+    meter: Mutex<SpeedMeter>,
+    last_speed: AtomicU64,
+    stats: Stats,
+    next_id: AtomicU32,
+    cancel: watch::Receiver<bool>,
+    max_connections: Arc<AtomicUsize>,
+    max_hedges: Arc<AtomicUsize>,
+}
+
+impl Shared {
+    fn cancelled(&self) -> bool {
+        *self.cancel.borrow()
+    }
+
+    fn all_finished(&self) -> bool {
+        if !self.resumable {
+            return self.segs.lock().unwrap().iter().all(|s| s.finished.load(Ordering::Relaxed));
+        }
+        self.segs.lock().unwrap().iter().all(|s| s.remaining() == 0 || s.finished.load(Ordering::Relaxed))
+    }
+
+    fn claim(&self) -> Option<Arc<Seg>> {
+        let segs = self.segs.lock().unwrap();
+        let best = segs
+            .iter()
+            .filter(|s| !s.busy.load(Ordering::Relaxed) && !s.finished.load(Ordering::Relaxed) && s.remaining() > 0)
+            .max_by_key(|s| s.remaining())?;
+        best.busy.store(true, Ordering::Relaxed);
+        Some(best.clone())
+    }
+
+    fn covered(&self) -> u64 {
+        self.segs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                let mut n = s.done();
+                if let Some(h) = *s.hedge_start.lock().unwrap() {
+                    n += s.end().saturating_sub(h);
+                }
+                n
+            })
+            .sum()
+    }
+
+    fn spans(&self) -> Vec<Span> {
+        let mut spans = Vec::new();
+        for seg in self.segs.lock().unwrap().iter() {
+            let frontier = seg.frontier();
+            if frontier > seg.start {
+                spans.push(Span { start: seg.start, end: frontier });
+            }
+            if let Some(h) = *seg.hedge_start.lock().unwrap() {
+                spans.push(Span { start: h, end: seg.end() });
+            }
+        }
+        spans
+    }
+
+    fn add_seg(&self, start: u64, end: u64) -> Arc<Seg> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let seg = Arc::new(Seg::new(id, start, end));
+        self.segs.lock().unwrap().push(seg.clone());
+        seg
+    }
+}
+
+/// Splits the largest remaining suffix off. Returns true when the table grew.
+fn split_largest(sh: &Shared) -> bool {
+    if !sh.resumable || sh.total.is_none() {
+        return false;
+    }
+    let segs = sh.segs.lock().unwrap();
+    let victim = segs
+        .iter()
+        .filter(|s| !s.hedged.load(Ordering::Relaxed) && s.hedge_start.lock().unwrap().is_none())
+        .filter(|s| s.remaining() >= MIN_SPLIT * 2)
+        .max_by_key(|s| s.remaining());
+    let Some(victim) = victim else { return false };
+
+    let rem = victim.remaining();
+    let new_start = victim.frontier() + rem / 2;
+    let old_end = victim.end();
+    if new_start <= victim.frontier() || new_start >= old_end {
+        return false;
+    }
+    victim.end.store(new_start, Ordering::Relaxed);
+    drop(segs);
+    sh.add_seg(new_start, old_end);
+    true
+}
+
+/// Supervisor loop. Returns when done, paused or failed.
+/// Engine-level tracing, off unless `DLX_TRACE` is set.
+macro_rules! trace {
+    ($($t:tt)*) => {
+        if std::env::var_os("DLX_TRACE").is_some() {
+            eprintln!("[dlx] {}", format!($($t)*));
+        }
+    };
+}
+
+pub async fn run(
+    opts: Options,
+    progress: watch::Sender<Arc<Snapshot>>,
+    handle: Handle,
+) -> Result<(Report, State)> {
+    let started = Instant::now();
+    let mut cfg = ClientConfig::default();
+    cfg.read_timeout = opts.read_timeout;
+    cfg.rcvbuf = opts.rcvbuf;
+    if let Some(ua) = &opts.user_agent {
+        cfg.user_agent = ua.clone();
+    }
+    let client = Arc::new(Client::new(cfg)?);
+
+    emit(&progress, Snapshot {
+        state: State::Probing,
+        url: opts.url.clone(),
+        file: String::new(),
+        total: None,
+        written: 0,
+        speed: 0.0,
+        eta: None,
+        active: 0,
+        target: opts.connections,
+        alive: 0,
+        hedges_active: 0,
+        retries: 0,
+        attempts: 0,
+        segments: Vec::new(),
+    });
+
+    trace!("probing {}", opts.url);
+    let probe = probe::probe(&client, &opts.url).await?;
+    trace!("probe done: size={:?} ranges={} type={:?}", probe.size, probe.resumable, probe.content_type);
+    let output = match opts.output.clone() {
+        Some(p) => p,
+        None => std::env::current_dir()?.join(probe::sanitize_file_name(&probe.file_name)),
+    };
+
+    // Odd sizes: without range support there is exactly one stream, and no adaptive anything.
+    let resumable = probe.resumable && probe.size.is_some();
+    let total = probe.size;
+    let start_conns = if resumable { opts.connections.clamp(1, 256) } else { 1 };
+    let cancel = handle.cancel.subscribe();
+
+    // Resume: the sidecar only ever describes bytes that were fsynced.
+    let mut resumed_from = 0u64;
+    #[allow(unused_assignments)]
+    let mut segs: Vec<(u64, u64)> = Vec::new();
+    let resumed = if opts.resume { try_resume(&output, &probe, resumable) } else { None };
+    match (&resumed, total) {
+        (Some(saved), Some(size)) => {
+            resumed_from = saved.covered();
+            segs = gaps(&saved.spans, size);
+            if segs.is_empty() {
+                // Everything is already on disk.
+                finish_file(&output)?;
+                let report = Report {
+                    bytes: resumed_from,
+                    elapsed: started.elapsed(),
+                    peak_connections: 0,
+                    hedges: 0,
+                    retries: 0,
+                    attempts: 0,
+                    statuses: Vec::new(),
+                    resumed_from,
+                };
+                emit_done(&progress, &output, size, resumed_from, &report);
+                return Ok((report, State::Completed));
+            }
+        }
+        _ => match total {
+            Some(size) => segs = vec![(0, size)],
+            None => segs = vec![(0, u64::MAX)],
+        },
+    }
+    // Split up front: waiting for the first epochs would leave most connections idle.
+    if resumable {
+        if let Some(size) = total {
+            let usable = (size / MIN_SPLIT).max(1) as usize;
+            let parts = start_conns.min(usable).max(1);
+            let mut next = Vec::with_capacity(parts);
+            for (a, b) in segs {
+                let n = parts.min(((b - a) / MIN_SPLIT).max(1) as usize);
+                for i in 0..n {
+                    let sa = a + (b - a) * i as u64 / n as u64;
+                    let sb = a + (b - a) * (i as u64 + 1) / n as u64;
+                    next.push((sa, sb));
+                }
+            }
+            segs = next;
+        }
+    }
+
+    let part = part_path(&output);
+    let size_hint = if resumable { total } else { None };
+    if !resumable {
+        // Nothing is resumable: start from a clean part file so an old one cannot mix in.
+        let _ = std::fs::remove_file(&part);
+    }
+    let writer = Arc::new(Writer::spawn(&part, size_hint, 64, opts.sync_every)?);
+    if resumed_from > 0 {
+        writer.written.store(resumed_from, Ordering::Relaxed);
+        writer.queued.store(resumed_from, Ordering::Relaxed);
+        writer.synced.store(resumed_from, Ordering::Relaxed);
+    }
+
+    let sh_target = handle.target.clone();
+    sh_target.store(start_conns, Ordering::Relaxed);
+    let sh = Arc::new(Shared {
+        segs: Mutex::new(Vec::new()),
+        total,
+        resumable,
+        target: {
+            sh_target.clone()
+        },
+        alive: AtomicUsize::new(0),
+        active: AtomicUsize::new(0),
+        hedges_active: AtomicUsize::new(0),
+        fetched: AtomicU64::new(0),
+        meter: Mutex::new(SpeedMeter::new(Duration::from_secs(2))),
+        last_speed: AtomicU64::new(0),
+        stats: Stats::default(),
+        next_id: AtomicU32::new(0),
+        cancel: cancel.clone(),
+        max_connections: handle.max_connections.clone(),
+        max_hedges: handle.hedges.clone(),
+    });
+    for (start, end) in segs {
+        sh.add_seg(start, end);
+    }
+
+    let url = probe.url.clone();
+    let mut workers: JoinSet<()> = JoinSet::new();
+    let mut hedge_set: JoinSet<()> = JoinSet::new();
+
+    trace!("writer ready, {} segments, target {}", sh.segs.lock().unwrap().len(), start_conns);
+    let mut snap = tokio::time::interval(SNAPSHOT_EVERY);
+    snap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut epoch = tokio::time::interval(EPOCH);
+    epoch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut save = writer::every(SAVE_EVERY);
+    let mut cancel_rx = cancel;
+
+    let mut last_speed = 0.0;
+    let mut last_fetched = 0u64;
+    let mut aimd_state = Aimd::default();
+    // A ceiling below the start count would strand workers: keep the target inside it.
+    sh.target.fetch_min(sh.max_connections.load(Ordering::Relaxed).max(1), Ordering::Relaxed);
+    let mut peak = 0usize;
+    let mut paused = false;
+    let mut failure: Option<String> = None;
+
+    loop {
+                // Keep the worker population at the target.
+        let target = sh.target.load(Ordering::Relaxed).max(1);
+        while sh.alive.load(Ordering::Relaxed) < target && !sh.cancelled() {
+            spawn_worker(&mut workers, &sh, &client, &writer, &url);
+        }
+
+        tokio::select! {
+            _ = snap.tick() => {
+                let health = writer.error();
+                if let Some(e) = &health {
+                    failure = Some(format!("disk: {e}"));
+                }
+                publish(&progress, &sh, &writer, &output, start_conns).await;
+                if health.is_some() {
+                    break;
+                }
+            }
+            _ = epoch.tick() => {
+                let fetched = sh.fetched.load(Ordering::Relaxed);
+                let speed = {
+                    let mut meter = sh.meter.lock().unwrap();
+                    meter.push(Instant::now(), fetched);
+                    meter.speed()
+                };
+                if sh.resumable && opts.adaptive && !sh.cancelled() {
+                    aimd(&sh, speed, last_speed, &mut aimd_state, opts.max_connections);
+                }
+                last_speed = speed;
+                last_fetched = fetched;
+                let alive = sh.alive.load(Ordering::Relaxed);
+                peak = peak.max(alive);
+                // Grow the table when there is a connection to spare, then hedge what is slow.
+                let target = sh.target.load(Ordering::Relaxed);
+                let mut guard = 0;
+                while open_segments(&sh) < target && guard < 16 {
+                    if !split_largest(&sh) {
+                        break;
+                    }
+                    guard += 1;
+                }
+                if opts.hedges > 0 && sh.max_hedges.load(Ordering::Relaxed) > 0 {
+                    hedge_slow(&sh, &client, &writer, &url, &mut hedge_set).await;
+                }
+            }
+            _ = save.tick() => {
+                if sh.resumable {
+                    let _ = save_state(&sh, &writer, &output).await;
+                }
+            }
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    paused = true;
+                }
+            }
+            joined = workers.join_next(), if !workers.is_empty() => {
+                if let Some(Err(e)) = joined {
+                    sh.stats.note_error(format!("worker: {e}"));
+                }
+            }
+            joined = hedge_set.join_next(), if !hedge_set.is_empty() => {
+                let _ = joined;
+            }
+        }
+
+                if failure.is_none() && !paused {
+            if let Some(e) = sh.stats.last_error() {
+                // A worker stopped with a hard error; only fatal once nothing is left to try.
+                if sh.all_finished() && sh.covered() < total.unwrap_or(u64::MAX) {
+                    failure = Some(e);
+                }
+            }
+        }
+
+        if failure.is_some() || paused || sh.all_finished() {
+            break;
+        }
+    }
+
+    // Wind down: stop workers, flush everything, then write the final state. Workers notice the
+    // cancel between reads, so this normally takes milliseconds; the timeout is the safety net.
+    let _ = handle.cancel.send(true);
+    if tokio::time::timeout(Duration::from_secs(3), workers.shutdown()).await.is_err() {
+        workers.abort_all();
+    }
+    hedge_set.abort_all();
+
+    let mut report = Report {
+        bytes: sh.covered(),
+        elapsed: started.elapsed(),
+        peak_connections: peak.max(sh.alive.load(Ordering::Relaxed)),
+        hedges: sh.stats.hedges.load(Ordering::Relaxed),
+        retries: sh.stats.retries.load(Ordering::Relaxed),
+        attempts: sh.stats.attempts.load(Ordering::Relaxed),
+        statuses: {
+            sh.stats.statuses()
+        },
+        resumed_from,
+    };
+
+    if let Some(err) = failure {
+        let _ = writer.sync().await;
+        if sh.resumable {
+            let _ = save_state(&sh, &writer, &output).await;
+        }
+        let _ = writer.close().await;
+        emit(&progress, Snapshot {
+            state: State::Failed(err.clone()),
+            url: opts.url.clone(),
+            file: output.display().to_string(),
+            total,
+            written: sh.covered(),
+            speed: 0.0,
+            eta: None,
+            active: 0,
+            target: sh.target.load(Ordering::Relaxed),
+            alive: 0,
+            hedges_active: 0,
+            retries: report.retries,
+            attempts: report.attempts,
+            segments: seg_views(&sh),
+        });
+        return Err(Error::Protocol(err));
+    }
+
+    if paused {
+        let _ = writer.sync().await;
+        if sh.resumable {
+            let _ = save_state(&sh, &writer, &output).await;
+        }
+        let written = writer.written.load(Ordering::Relaxed);
+        let _ = writer.close().await;
+        report.bytes = written;
+        emit(&progress, Snapshot {
+            state: State::Paused,
+            url: opts.url.clone(),
+            file: output.display().to_string(),
+            total,
+            written,
+            speed: 0.0,
+            eta: None,
+            active: 0,
+            target: sh.target.load(Ordering::Relaxed),
+            alive: 0,
+            hedges_active: 0,
+            retries: report.retries,
+            attempts: report.attempts,
+            segments: seg_views(&sh),
+        });
+        return Ok((report, State::Paused));
+    }
+
+    // Done: everything on disk, synced, then one atomic rename.
+    writer.sync().await?;
+    let written = writer.written.load(Ordering::Relaxed);
+    writer.close().await?;
+    if let Some(size) = total {
+        let actual = std::fs::metadata(&part)?.len();
+        if actual < size {
+            return Err(Error::Protocol(format!("file is {actual} bytes, expected {size}")));
+        }
+    }
+    finish_part(&output)?;
+    state::remove(&output);
+    report.bytes = written;
+    emit_done(&progress, &output, total.unwrap_or(written), written, &report);
+    Ok((report, State::Completed))
+}
+
+fn spawn_worker(
+    set: &mut JoinSet<()>,
+    sh: &Arc<Shared>,
+    client: &Arc<Client>,
+    writer: &Arc<Writer>,
+    url: &Url,
+) {
+    sh.alive.fetch_add(1, Ordering::Relaxed);
+    let sh = sh.clone();
+    let client = client.clone();
+    let writer = writer.clone();
+    let url = url.clone();
+    set.spawn(async move { worker(sh, client, writer, url).await });
+}
+
+async fn worker(sh: Arc<Shared>, client: Arc<Client>, writer: Arc<Writer>, url: Url) {
+    let mut buf = vec![0u8; READ_BUF];
+    loop {
+        if sh.cancelled() {
+            break;
+        }
+        // Retire when AIMD has decided there are too many of us.
+        if sh.alive.load(Ordering::Relaxed) > sh.target.load(Ordering::Relaxed).max(1) {
+            break;
+        }
+        let Some(seg) = sh.claim() else {
+            if sh.all_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            continue;
+        };
+
+        sh.active.fetch_add(1, Ordering::Relaxed);
+        let outcome = stream_segment(&sh, &client, &writer, &seg, &url, &mut buf).await;
+        sh.active.fetch_sub(1, Ordering::Relaxed);
+        seg.busy.store(false, Ordering::Relaxed);
+
+        match outcome {
+            Outcome::Done => {
+                if seg.remaining() == 0 {
+                    seg.finished.store(true, Ordering::Relaxed);
+                }
+                seg.rate.lock().unwrap().reset();
+            }
+            Outcome::Retry(why) => {
+                let n = seg.retries.fetch_add(1, Ordering::Relaxed) + 1;
+                sh.stats.retries.fetch_add(1, Ordering::Relaxed);
+                if n > 3 {
+                    sh.stats.note_error(why);
+                    seg.finished.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                // Jittered exponential backoff, interruptible by a pause.
+                let wait = Duration::from_millis(400 * (1 << (n - 1).min(4)) + (n as u64 * 137 % 300));
+                let mut cancel = sh.cancel.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = cancel.changed() => {}
+                }
+            }
+            Outcome::Failed(why) => {
+                sh.stats.note_error(why);
+                seg.finished.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    sh.alive.fetch_sub(1, Ordering::Relaxed);
+}
+
+enum Outcome {
+    Done,
+    Retry(String),
+    Failed(String),
+}
+
+async fn stream_segment(
+    sh: &Shared,
+    client: &Client,
+    writer: &Writer,
+    seg: &Seg,
+    url: &Url,
+    buf: &mut [u8],
+) -> Outcome {
+    let from = seg.frontier();
+    let end = seg.eff_end();
+    if from >= end {
+        return Outcome::Done;
+    }
+
+    let range = if sh.resumable { Some((from, end - 1)) } else { None };
+    let mut cancel = sh.cancel.clone();
+    // A pause must not wait for the network: the in-flight request is dropped with it.
+    let Some(request) = (tokio::select! {
+        r = client.get(url, range) => Some(r),
+        _ = cancel.changed() => None,
+    }) else {
+        return Outcome::Done;
+    };
+    let mut resp = match request {
+        Ok(r) => r,
+        Err(e) => {
+            if let Error::Status(code) = &e {
+                sh.stats.note_status(*code);
+            }
+            return Outcome::Retry(format!("connect: {e}"));
+        }
+    };
+    sh.stats.attempts.fetch_add(1, Ordering::Relaxed);
+    sh.stats.note_status(resp.status);
+
+    if resp.status == 416 {
+        return Outcome::Done;
+    }
+    if resp.status != 206 && resp.status != 200 {
+        return Outcome::Retry(format!("server answered {}", resp.status));
+    }
+    if sh.resumable && resp.status == 200 {
+        // The server ignored the range: writing this at our offset would corrupt the file.
+        return Outcome::Failed("server ignored the Range header".to_string());
+    }
+
+    let mut last_rate = Instant::now();
+    let mut bytes_since = 0u64;
+    loop {
+        if sh.cancelled() {
+            return Outcome::Done;
+        }
+        // The supervisor may have split this segment or a hedge may have taken its tail.
+        let limit = seg.eff_end().saturating_sub(seg.frontier());
+        if limit == 0 {
+            return Outcome::Done;
+        }
+        let want = (limit as usize).min(buf.len());
+        let n = match tokio::select! {
+            r = resp.body.read(&mut buf[..want]) => r,
+            _ = cancel.changed() => return Outcome::Done,
+        } {
+            Ok(n) => n,
+            Err(e) => {
+                return Outcome::Retry(format!("read: {e}"));
+            }
+        };
+        if n == 0 {
+            if sh.resumable && seg.remaining() > 0 {
+                return Outcome::Retry("connection closed early".to_string());
+            }
+            seg.finished.store(true, Ordering::Relaxed);
+            return Outcome::Done;
+        }
+
+        let offset = seg.frontier();
+        // Identical bytes may also arrive from a hedge; positional writes make that harmless.
+        if let Err(e) = writer.write(offset, buf[..n].to_vec()).await {
+            return Outcome::Failed(format!("disk: {e}"));
+        }
+        seg.done.fetch_add(n as u64, Ordering::Relaxed);
+        sh.fetched.fetch_add(n as u64, Ordering::Relaxed);
+
+        bytes_since += n as u64;
+        let elapsed = last_rate.elapsed();
+        if elapsed >= RATE_WINDOW {
+            let sample = bytes_since as f64 / elapsed.as_secs_f64();
+            seg.rate.lock().unwrap().update(sample);
+            last_rate = Instant::now();
+            bytes_since = 0;
+        }
+    }
+}
+
+/// Additive increase, multiplicative decrease, driven by measured aggregate throughput.
+///
+/// One epoch is not evidence: throughput wobbles for reasons that have nothing to do with the
+/// connection count (a CDN edge changing, a Wi-Fi hiccup, the tail of the file). So an increase needs
+/// two improving epochs in a row and a decrease needs two clearly worse ones, which keeps the
+/// controller from flapping while still reacting within a few seconds.
+fn aimd(sh: &Shared, speed: f64, last_speed: f64, history: &mut Aimd, max: usize) {
+    let max = max.max(1).min(sh.max_connections.load(Ordering::Relaxed).max(1));
+    let target = sh.target.load(Ordering::Relaxed);
+    let active = sh.active.load(Ordering::Relaxed);
+
+    if last_speed <= 0.0 || speed <= 0.0 {
+        return;
+    }
+    let gain = speed / last_speed;
+    history.up = if gain > 1.03 { history.up + 1 } else { 0 };
+    history.down = if gain < 0.85 { history.down + 1 } else { 0 };
+
+    if history.up >= 2 && target < max && active >= target {
+        sh.target.store((target + 1).min(max), Ordering::Relaxed);
+        history.up = 0;
+    } else if history.down >= 2 && target > 1 {
+        sh.target.store((target * 3 / 4).max(1), Ordering::Relaxed);
+        history.down = 0;
+    }
+}
+
+#[derive(Default)]
+struct Aimd {
+    up: u8,
+    down: u8,
+}
+
+/// Gives a slow segment's tail a second, independent request.
+async fn hedge_slow(
+    sh: &Arc<Shared>,
+    client: &Arc<Client>,
+    writer: &Arc<Writer>,
+    url: &Url,
+    set: &mut JoinSet<()>,
+) {
+    let budget = sh.max_hedges.load(Ordering::Relaxed);
+    if budget == 0 || sh.hedges_active.load(Ordering::Relaxed) >= budget {
+        return;
+    }
+    let (victim, rates) = {
+        let segs = sh.segs.lock().unwrap();
+        let mut rates: Vec<f64> = segs.iter().filter(|s| s.busy.load(Ordering::Relaxed)).map(|s| s.rate()).collect();
+        rates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if rates.len() < 2 {
+            return;
+        }
+        let median = rates[rates.len() / 2];
+        let victim = segs
+            .iter()
+            .filter(|s| s.busy.load(Ordering::Relaxed))
+            .filter(|s| !s.hedged.load(Ordering::Relaxed) && s.hedge_start.lock().unwrap().is_none())
+            .filter(|s| s.remaining() >= HEDGE_MIN_REMAINING)
+            .filter(|s| s.rate() * 2.0 < median)
+            .min_by(|a, b| a.rate().partial_cmp(&b.rate()).unwrap_or(std::cmp::Ordering::Equal))
+            .cloned();
+        (victim, rates)
+    };
+    let (Some(victim), _) = (victim, rates) else { return };
+    victim.hedged.store(true, Ordering::Relaxed);
+    sh.stats.hedges.fetch_add(1, Ordering::Relaxed);
+    sh.hedges_active.fetch_add(1, Ordering::Relaxed);
+
+    let sh2 = sh.clone();
+    let client2 = client.clone();
+    let writer2 = writer.clone();
+    let url2 = url.clone();
+    set.spawn(async move {
+        let end = victim.end();
+        let eff = victim.eff_end();
+        let bytes = HEDGE_MAX_BYTES.min(eff.saturating_sub(victim.frontier()) / 2).max(1);
+        let start = eff.saturating_sub(bytes);
+        if start < victim.frontier() {
+            sh2.hedges_active.fetch_sub(1, Ordering::Relaxed);
+            return;
+        }
+        let ok = async {
+            let mut resp = client2.get(&url2, Some((start, end - 1))).await.ok()?;
+            if resp.status != 206 {
+                return None;
+            }
+            let mut buf = vec![0u8; READ_BUF];
+            let mut pos = start;
+            while pos < end {
+                if *sh2.cancel.borrow() {
+                    return None;
+                }
+                let want = ((end - pos) as usize).min(buf.len());
+                let n = resp.body.read(&mut buf[..want]).await.ok()?;
+                if n == 0 {
+                    return None;
+                }
+                writer2.write(pos, buf[..n].to_vec()).await.ok()?;
+                pos += n as u64;
+            }
+            Some(())
+        }
+        .await;
+        if ok.is_some() {
+            // The tail is on disk now; the segment's reader stops at this boundary.
+            *victim.hedge_start.lock().unwrap() = Some(start);
+            victim.rate.lock().unwrap().reset();
+            let _ = sh2.fetched.fetch_add(0, Ordering::Relaxed);
+        } else {
+            victim.hedged.store(false, Ordering::Relaxed);
+        }
+        sh2.hedges_active.fetch_sub(1, Ordering::Relaxed);
+    });
+}
+
+/// Segments that still have bytes to fetch (busy or not).
+fn open_segments(sh: &Shared) -> usize {
+    sh.segs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|s| !s.finished.load(Ordering::Relaxed) && s.remaining() > 0)
+        .count()
+}
+
+fn seg_views(sh: &Shared) -> Vec<SegView> {
+    let guard = sh.segs.lock().unwrap();
+    let views = guard
+        .iter()
+        .map(|s| SegView {
+            id: s.id,
+            start: s.start,
+            end: s.eff_end(),
+            done: s.done().min(s.remaining() + s.done()),
+            rate: s.rate(),
+            hedged: s.hedge_start.lock().unwrap().is_some(),
+        })
+        .collect();
+    drop(guard);
+    views
+}
+
+async fn publish(
+    progress: &watch::Sender<Arc<Snapshot>>,
+    sh: &Arc<Shared>,
+    writer: &Arc<Writer>,
+    output: &std::path::Path,
+    _start_conns: usize,
+) {
+        let written = writer.written.load(Ordering::Relaxed);
+    let fetched = sh.fetched.load(Ordering::Relaxed);
+        let speed = match sh.meter.try_lock() {
+        Ok(mut meter) => {
+            meter.push(Instant::now(), fetched);
+            let s = meter.speed();
+            sh.last_speed.store(s.to_bits(), Ordering::Relaxed);
+            s
+        }
+        Err(std::sync::TryLockError::WouldBlock) => f64::from_bits(sh.last_speed.load(Ordering::Relaxed)),
+        Err(std::sync::TryLockError::Poisoned(_)) => 0.0,
+    };
+
+        let snap = Snapshot {
+        state: State::Downloading,
+        url: String::new(),
+        file: output.display().to_string(),
+        total: sh.total,
+        written,
+        speed,
+        eta: match (sh.total, speed) {
+            (Some(total), s) if s > 1.0 && total > written => Some(Duration::from_secs_f64((total - written) as f64 / s)),
+            _ => None,
+        },
+        active: sh.active.load(Ordering::Relaxed),
+        target: sh.target.load(Ordering::Relaxed),
+        alive: sh.alive.load(Ordering::Relaxed),
+        hedges_active: sh.hedges_active.load(Ordering::Relaxed),
+        retries: sh.stats.retries.load(Ordering::Relaxed),
+        attempts: sh.stats.attempts.load(Ordering::Relaxed),
+        segments: seg_views(sh),
+    };
+    trace!(
+        "written={} speed={:.2}MB/s active={} alive={} target={} segs={}",
+        written,
+        speed / 1e6,
+        sh.active.load(Ordering::Relaxed),
+        sh.alive.load(Ordering::Relaxed),
+        sh.target.load(Ordering::Relaxed),
+        sh.segs.lock().unwrap().len()
+    );
+    emit(progress, snap);
+}
+
+fn emit(progress: &watch::Sender<Arc<Snapshot>>, snap: Snapshot) {
+    let _ = progress.send(Arc::new(snap));
+}
+
+fn emit_done(
+    progress: &watch::Sender<Arc<Snapshot>>,
+    output: &std::path::Path,
+    total: u64,
+    written: u64,
+    report: &Report,
+) {
+    let _ = total;
+    emit(progress, Snapshot {
+        state: State::Completed,
+        url: String::new(),
+        file: output.display().to_string(),
+        total: Some(written),
+        written,
+        speed: report.bytes as f64 / report.elapsed.as_secs_f64().max(1e-9),
+        eta: Some(Duration::ZERO),
+        active: 0,
+        target: 0,
+        alive: 0,
+        hedges_active: 0,
+        retries: report.retries,
+        attempts: report.attempts,
+        segments: Vec::new(),
+    });
+}
+
+async fn save_state(sh: &Shared, writer: &Writer, output: &std::path::Path) -> Result<()> {
+    let Some(size) = sh.total else { return Ok(()) };
+    // Force first: the sidecar must never claim bytes that are not on stable storage.
+    writer.sync().await?;
+    let mut saved = SavedState::new("", "", size);
+    saved.resumable = sh.resumable;
+    saved.spans = sh.spans();
+    saved.normalize();
+    state::save(output, &saved)?;
+    Ok(())
+}
+
+/// Loads a sidecar, but only when it still describes the same resource.
+fn try_resume(output: &std::path::Path, probe: &Probe, resumable: bool) -> Option<SavedState> {
+    if !resumable {
+        return None;
+    }
+    let saved = state::load(output)?;
+    let size = probe.size?;
+    if saved.size != size || saved.spans.is_empty() {
+        return None;
+    }
+    if let (Some(a), Some(b)) = (&saved.etag, &probe.etag) {
+        if a != b {
+            return None;
+        }
+    }
+    if let (Some(a), Some(b)) = (&saved.last_modified, &probe.last_modified) {
+        if a != b {
+            return None;
+        }
+    }
+    let part = part_path(output);
+    if std::fs::metadata(&part).ok()?.len() < size {
+        return None;
+    }
+    Some(saved)
+}
+
+fn gaps(spans: &[Span], size: u64) -> Vec<(u64, u64)> {
+    let mut gaps = Vec::new();
+    let mut pos = 0u64;
+    for span in spans {
+        if span.start > pos {
+            gaps.push((pos, span.start.min(size)));
+        }
+        pos = pos.max(span.end);
+    }
+    if pos < size {
+        gaps.push((pos, size));
+    }
+    gaps.retain(|(a, b)| b > a);
+    gaps
+}
+
+/// Downloads go to `<name>.dlx.part`; only a complete file gets the real name.
+pub fn part_path(output: &std::path::Path) -> std::path::PathBuf {
+    let mut name = output.file_name().map(|s| s.to_os_string()).unwrap_or_default();
+    name.push(".dlx.part");
+    output.with_file_name(name)
+}
+
+fn finish_part(output: &std::path::Path) -> Result<()> {
+    let part = part_path(output);
+    if output.exists() {
+        std::fs::remove_file(output)?;
+    }
+    std::fs::rename(&part, output)?;
+    Ok(())
+}
+
+fn finish_file(output: &std::path::Path) -> Result<()> {
+    let part = part_path(output);
+    if part.exists() {
+        if output.exists() {
+            std::fs::remove_file(output)?;
+        }
+        std::fs::rename(&part, output)?;
+    }
+    state::remove(output);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gap_math() {
+        let spans = vec![Span { start: 0, end: 10 }, Span { start: 30, end: 40 }];
+        assert_eq!(gaps(&spans, 50), vec![(10, 30), (40, 50)]);
+        let full = vec![Span { start: 0, end: 50 }];
+        assert!(gaps(&full, 50).is_empty());
+    }
+}

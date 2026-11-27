@@ -1,0 +1,17 @@
+[package]
+name = "dlx-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command line front end for the dlx download engine"
+
+[[bin]]
+name = "dlx"
+path = "src/main.rs"
+
+[dependencies]
+dlx-core = { workspace = true }
+tokio = { workspace = true }
+clap = { version = "4", features = ["derive", "wrap_help"] }
+indicatif = "0.17"

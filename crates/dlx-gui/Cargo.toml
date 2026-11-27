@@ -1,0 +1,16 @@
+[package]
+name = "dlx-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "dlx-gui"
+path = "src/main.rs"
+
+[dependencies]
+dlx-core = { workspace = true }
+tokio = { workspace = true }
+gpui = "0.2"
+clap = { version = "4", features = ["derive"] }

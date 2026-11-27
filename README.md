@@ -1,0 +1,131 @@
+# dlx
+
+A segmented, adaptive HTTP downloader: one **CLI**, one **TUI**, one **GPUI** window — all on top of
+the same engine.
+
+```
+dlx https://example.com/file.iso            # CLI, progress bar, resumable
+dlx-tui https://example.com/file.iso        # full screen dashboard
+dlx-gui https://example.com/file.iso        # native window (GPUI)
+dlx bench https://example.com/file.iso      # throughput vs connection count
+```
+
+## Why another downloader?
+
+A single TCP connection rarely uses a fast line. Slow start, a congestion window that halves on one
+lost packet, server-side per-connection bandwidth caps, and distance all leave bandwidth on the
+table. Splitting a file into ranges and fetching them in parallel fixes that — which is what XDM and
+IDM have done for years.
+
+`dlx` does the same thing, plus a few things they do not:
+
+| | XDM 9 | IDM | **dlx** |
+|---|---|---|---|
+| Dynamic segmentation (split the largest remaining span) | yes | yes, in-half rule | yes |
+| Connection count | fixed setting | fixed setting | **AIMD on measured throughput** |
+| Slow-segment handling | tail racing (<256 KiB) | reassignment | **hedging: duplicate request for a slow segment's tail, any size** |
+| Splits before the first byte | ramps up | ramps up | **pre-split to the target count** |
+| Receive buffer (`SO_RCVBUF`) | default | default | **set before `connect` (window scale sized to it)** |
+| HTTP/2 | disabled (HTTP/1.1 forced) | n/a | disabled, on purpose (same reason) |
+| Write path | positional writes, fsync every 8 MB | per-part files, assembled at the end | **single writer thread, batched `pwritev`, fsync every 256 MiB** |
+| Progress publish path | lock per 64 KiB per chunk | n/a | **lock-free counters; the UI never blocks the engine** |
+| Resume source of truth | synced state | saved positions | **sidecar written only after `fsync`** |
+
+## Measured
+
+`cdn.kernel.org`, 134 MiB tarball, same host, same minute (`dlx bench --sweep 1,2,4,8,12`):
+
+```
+conns    throughput       peak    vs 1x
+1        12.3 MiB/s          1    1.00x
+2        22.1 MiB/s          2    1.80x
+4        22.8 MiB/s          4    1.85x
+8        26.3 MiB/s          8    2.14x
+12       28.6 MiB/s         12    2.33x
+```
+
+That is the whole point: this host caps a single stream at ~12 MiB/s, and no amount of client-side
+tuning beats it on one connection. Whether *your* host behaves like this is measurable in one command
+(`dlx bench`); if the curve is flat from 1 connection, the bottleneck is not per-connection and no
+downloader will help.
+
+## Build
+
+```bash
+cargo build --release --workspace   # all three front ends
+cargo build --release               # default members: engine, CLI, TUI (no GPUI toolchain)
+./target/release/dlx --help
+./target/release/dlx-tui --help
+./target/release/dlx-gui --help     # Linux: needs wayland/x11 + Vulkan or GL
+cargo test
+```
+
+The GPUI front end pulls `xattr 0.2.3` through `zed-async-tar`, whose Linux arm uses a `libc`
+constant that current `libc` no longer defines. `vendor/xattr` is a one-line local patch (`ENOATTR`
+→ `ENODATA` on Linux/Android), referenced from the workspace `[patch.crates-io]`.
+
+## CLI
+
+```
+dlx <URL> [-o FILE] [-x CONNECTIONS] [--max-connections N] [--hedge N] [--rcvbuf 8M]
+          [--no-adaptive] [--no-resume] [--read-timeout SECS] [--sync-every 256M] [-q]
+dlx bench <URL> [--sweep 1,2,4,8,16] [--sample-mib 64] [--keep]
+```
+
+- `Ctrl-C` pauses and saves; running the same command again resumes from the sidecar. A pause is
+  immediate: in-flight requests are dropped, not waited out.
+- `--rcvbuf 8M` sets `SO_RCVBUF` before `connect` (best effort; the kernel clamps to
+  `net.core.rmem_max`). Worth trying on high bandwidth × high RTT links.
+- `--no-adaptive` pins the connection count, which is what you want when benchmarking.
+
+## TUI
+
+Full screen dashboard: overall gauge, live engine counters (active/spawned/target, hedges,
+attempts), one row per segment with its own bar and measured rate.
+
+| key | action |
+|---|---|
+| `p` / `space` | pause (state is saved) / resume |
+| `+` / `-` | raise/lower the connection ceiling while running |
+| `q` / `Esc` | quit (pauses first) |
+
+## GUI
+
+GPUI window with the same information: progress, per-segment bars, speed, ETA, and buttons for
+pause/resume and the connection ceiling. The engine runs on its own Tokio runtime; the view polls a
+mirrored snapshot 8 times a second, so no lock is ever held while rendering.
+
+## How it works
+
+```
+probe ──► segment table ──► N workers (one range request each)
+                              │
+                              ▼
+                     writer thread: batched pwritev, fallocate, rare fsync
+                              │
+                              ▼
+                     snapshot (5/s) ──► CLI / TUI / GUI
+```
+
+The supervisor loop owns the clock:
+
+1. **AIMD** — every 2 s, compare aggregate throughput with the last epoch: +3% and the ceiling has
+   room → one more connection; −10% → drop to ¾ of the target.
+2. **Split** — while open segments < target, split the largest remaining span in half (suffix rule, so
+   a reader that is already streaming simply stops earlier).
+3. **Hedge** — a busy segment whose EWMA is under half the median gets a second request for a 4 MiB
+   tail; the first copy to arrive wins, the other stream is abandoned. Both write identical bytes at
+   identical offsets, so overlap is harmless.
+4. **Save** — every 5 s: `fsync`, then write the sidecar. A crash can therefore never make the
+   sidecar claim bytes that are not on stable storage.
+
+Details and the reasoning behind each choice: [`docs/design.md`](docs/design.md).
+
+## Status
+
+Working: HTTP/1.1 ranged downloads, resume, AIMD, hedging, pause/resume, CLI/TUI/GUI, benchmark sweep.
+
+Not yet: `io_uring` write path (the current batched `pwritev` is within a few percent at gigabit
+speed), multi-IP fan-out, HLS/DASH, Windows IOCP backend.
+
+Only download what you are allowed to download.

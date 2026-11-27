@@ -1,0 +1,18 @@
+[package]
+name = "dlx-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Full screen front end for the dlx download engine"
+
+[[bin]]
+name = "dlx-tui"
+path = "src/main.rs"
+
+[dependencies]
+dlx-core = { workspace = true }
+tokio = { workspace = true }
+ratatui = "0.29"
+crossterm = "0.28"
+clap = { version = "4", features = ["derive"] }
