@@ -37,7 +37,7 @@
       "groupName": "gpui"
     },
     {
-      "description": "One PR for all patch bumps, so a quiet week is a single click instead of twelve.",
+      "description": "Patch bumps usually need no range change under update-lockfile (weekly lockFileMaintenance carries them); this rule is for the ones that do, because their range is narrow (webpki-roots 0.26.x, socket2 0.5.x).",
       "matchManagers": ["cargo"],
       "matchUpdateTypes": ["patch"],
       "groupName": "cargo patch updates"
