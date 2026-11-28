@@ -204,6 +204,25 @@ instead of re-claiming the same span forever. The proxy suite runs a real forwar
 plain-HTTP download through it (checking the requests arrive in absolute form), a `CONNECT` with
 credentials, and a `407`.
 
+## Dependencies
+
+Renovate watches the three kinds of dependency this repo has: cargo crates (including the 68
+transitive ones gpui drags in), the GitHub Actions used by CI (pinned to commit SHAs, not tags), and
+the runner images. Its [dependency dashboard](https://github.com/mrrizkin/dlx/issues) is the place to
+see and approve the deferred ones.
+
+* **Vulnerabilities are not scheduled.** GitHub advisories and OSV both feed it; a vulnerable crate
+  opens a PR immediately, outside every window, and never automerges on its own.
+* **Patch and minor bumps are grouped** (`cargo patch updates`, `cargo minor updates`) so a quiet
+  week is one review. `rangeStrategy: update-lockfile` means Cargo.lock moves and `Cargo.toml` keeps
+  its ranges, except where a range is too narrow to hold the fix.
+* **Majors need approval** on the dashboard, and gpui's tree (`gpui`, `blade-*`, `zed-*`) moves as one
+  branch because a partial bump fails at link time rather than at compile time.
+* `vendor/xattr` is excluded: it is a local one-line patch for the Linux `ENOATTR`/`ENODATA` breakage.
+
+PRs are gated by the seven CI jobs (`master` requires all of them and an up-to-date branch), so an
+automerged digest bump still has to pass the same build, test and packaging run as anything else.
+
 ## Status
 
 Working: HTTP/1.1 ranged downloads, resume, connection reuse, buffer recycling, AIMD with
