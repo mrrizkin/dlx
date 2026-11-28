@@ -1,5 +1,8 @@
 # dlx
 
+[![ci](https://github.com/mrrizkin/dlx/actions/workflows/ci.yml/badge.svg)](https://github.com/mrrizkin/dlx/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/mrrizkin/dlx?include_prereleases)](https://github.com/mrrizkin/dlx/releases)
+
 A segmented, adaptive HTTP downloader: one **CLI**, one **TUI**, one **GPUI** window — all on top of
 the same engine.
 
@@ -207,6 +210,12 @@ Working: HTTP/1.1 ranged downloads, resume, connection reuse, buffer recycling, 
 rate-limit backoff, hedging (by rate, not by tail size), endgame fine splitting, failed-span retry
 priority with backoff, fan-out, extra headers, HTTP proxy (`CONNECT` and absolute-form), pause/resume,
 CLI/TUI/GUI, benchmark sweep, 33 tests.
+
+Two Dependabot advisories are accepted, both in `dlx-gui`'s dependency chain and both without a
+fix in a version `gpui` allows: `grid 0.18` (an integer overflow in `Grid::expand_rows`, reachable
+only through gpui's own layout cache, which this program never drives) and `lru 0.12` (`IterMut`
+Stacked-Borrows violation, an iterator we do not reach). They will be taken when `gpui` raises those
+requirements; the CLI and TUI do not link either crate.
 
 Not yet: `io_uring` write path (batched `pwritev` is within a few percent at gigabit speed, and the
 measurement in [`docs/audit.md`](docs/audit.md) says the remaining cost is the kernel's two copies,

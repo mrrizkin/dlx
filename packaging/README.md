@@ -17,8 +17,8 @@ everywhere, which is at least honest).
 |---|---|---|---|
 | Arch (`PKGBUILD`) | `just arch` or `packaging/arch/build-local.sh` | `sudo pacman -U dist/dlx-*.pkg.tar.zst` | **built and inspected** here (makepkg 7.1, Artix) |
 | Debian/Ubuntu (`.deb`) | `just deb` | `sudo apt install ./dist/dlx_*.deb` | **built, checked with `ar`/`bsdtar`, extracted, all three binaries run** |
-| Fedora/RHEL (`.rpm`) | `just rpm` (needs `rpm-build`) | `sudo dnf install dist/dlx-*.rpm` | spec written; built by the `rpm` CI job in a Fedora container |
-| Flatpak | `just flatpak` (needs `flatpak-builder` + 24.08 SDK) | `flatpak install --user dist/dlx.flatpak` | manifest rendered and validated; built by the `flatpak` CI job |
+| Fedora/RHEL (`.rpm`) | `just rpm` (needs `rpm-build`) | `sudo dnf install dist/dlx-*.rpm` | **built and installed into a scratch root by the `rpm` CI job** (Fedora container) |
+| Flatpak | `just flatpak` (needs `flatpak-builder` + 24.08 SDK) | `flatpak install --user dist/dlx.flatpak` | **built and bundled by the `flatpak` CI job**, from the manifest in this repo |
 | AppImage | `just appimage` (downloads `appimagetool` once) | `./dist/dlx-*-x86_64.AppImage` | **built and executed** (`cli --version`) |
 
 "Verified" means it was actually produced and exercised on this machine, not that the recipe looks
