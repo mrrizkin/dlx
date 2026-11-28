@@ -1,0 +1,69 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices",
+    ":dependencyDashboard",
+    ":maintainLockFilesWeekly",
+    ":semanticCommits"
+  ],
+  "timezone": "Asia/Jakarta",
+  "rangeStrategy": "bump",
+  "ignorePaths": [
+    "vendor/**",
+    "dist/**",
+    "build/**",
+    ".cache/**",
+    "packaging/arch/src/**",
+    "packaging/arch/pkg/**"
+  ],
+  "prConcurrentLimit": 3,
+  "prHourlyLimit": 2,
+  "osvVulnerabilityAlerts": true,
+  "vulnerabilityAlerts": {
+    "description": "Two sources on purpose: GitHub's advisory database (this block) and OSV. A vulnerable dependency opens a PR immediately, outside every schedule, and never automerges -- the point of an advisory is that changing the version deserves a look.",
+    "enabled": true,
+    "labels": ["security"],
+    "prCreation": "immediate",
+    "schedule": ["at any time"],
+    "minimumReleaseAge": null,
+    "automerge": false
+  },
+  "packageRules": [
+    {
+      "description": "gpui and the zed crates behind it (blade, collections, zed-async-tar) are one tree; upstream never tests a partial bump, and a mismatch fails at link time.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["gpui", "zed-*", "blade-*", "collections", "ashpd"],
+      "groupName": "gpui"
+    },
+    {
+      "description": "One PR for all patch bumps, so a quiet week is a single click instead of twelve.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "cargo patch updates"
+    },
+    {
+      "description": "Minor bumps grouped by the layer they belong to, merged by hand.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor"],
+      "groupName": "cargo minor updates"
+    },
+    {
+      "description": "Major bumps are not silently proposed in the PR list; they wait on the dependency dashboard.",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "xattr is vendored as a one-line local patch for the Linux ENOATTR/ENODATA breakage; there is no upstream version to bump, and a Renovate PR would delete the patch.",
+      "matchPackageNames": ["xattr"],
+      "enabled": false
+    },
+    {
+      "description": "A pinned action digest is the one update with no source change at all, so it may merge itself once CI agrees.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["pin", "digest"],
+      "automerge": true,
+      "platformAutomerge": true
+    }
+  ]
+}
