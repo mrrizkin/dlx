@@ -49,6 +49,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: system libraries the GUI links against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev \
+            pkg-config cmake clang libxkbcommon0 libxkbcommon-x11-0
       - run: cargo build --locked --release --workspace
       - run: ./packaging/debian/build.sh
       - name: inspect the package
@@ -70,7 +77,11 @@ jobs:
     container: fedora:latest
     steps:
       - name: toolchain
-        run: dnf install -y git tar gcc gcc-c++ make cargo rust rpm-build glibc-devel
+        run: dnf install -y dnf-plugins-core rpm-build git tar
+      - name: the spec's own BuildRequires
+        # installs straight from the spec, so an incomplete BuildRequires list fails here rather
+        # than on a user's machine
+        run: dnf builddep -y packaging/rpm/dlx.spec
       - uses: actions/checkout@v4
       - name: build
         run: ./packaging/rpm/build.sh
@@ -92,7 +103,8 @@ jobs:
     steps:
       - name: toolchain
         run: |
-          pacman -Syu --noconfirm --needed base-devel rust cargo git tar zstd
+          pacman -Syu --noconfirm --needed base-devel rust cargo git tar zstd \
+            libxcb libxkbcommon libxkbcommon-x11 wayland fontconfig freetype2
           useradd -m builder
       - uses: actions/checkout@v4
       - name: makepkg (not as root)
@@ -115,6 +127,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: system libraries the GUI links against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev libvulkan-dev \
+            pkg-config cmake clang libxkbcommon0 libxkbcommon-x11-0
       - run: cargo build --locked --release --workspace
       - run: ./packaging/appimage/build.sh
       - name: run it without FUSE

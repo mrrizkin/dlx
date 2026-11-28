@@ -20,11 +20,26 @@ BuildRequires:  rust
 BuildRequires:  gcc
 BuildRequires:  gcc-c++
 BuildRequires:  glibc-devel
+# dlx-gui links these; without the -devel packages the link step fails with "cannot find -lxcb".
+BuildRequires:  libxcb-devel
+BuildRequires:  libxkbcommon-devel
+BuildRequires:  libxkbcommon-x11-devel
+BuildRequires:  wayland-devel
+BuildRequires:  fontconfig-devel
+BuildRequires:  freetype-devel
+BuildRequires:  vulkan-loader-devel
+BuildRequires:  pkgconf-pkg-config
+BuildRequires:  clang
+BuildRequires:  cmake
+BuildRequires:  make
 Requires:       glibc%{?_isa}
 Requires:       libgcc%{?_isa}
+Requires:       libxcb
+Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
+Requires:       fontconfig
+Requires:       freetype
 Recommends:     vulkan-loader
-Recommends:     libxkbcommon
-Recommends:     libxkbcommon-x11
 %if 0%{?suse_version}
 BuildRequires:  rust-cargo
 %endif

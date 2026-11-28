@@ -13,12 +13,11 @@ pkgdesc='Adaptive segmented HTTP downloader with a CLI, a TUI, and a GPUI window
 arch=('x86_64' 'aarch64')
 url='https://github.com/mrrizkin/dlx'
 license=('MIT')
-# Rust links these; the GUI additionally needs the X11/xkb and a Vulkan or GL driver at runtime,
-# which are already pulled in by any desktop, so they are optional rather than dependencies.
-depends=('glibc' 'gcc-libs')
-optdepends=('vulkan-icd-loader: GPU driver for the dlx-gui window'
-            'libxkbcommon: dlx-gui on X11'
-            'wayland: dlx-gui on Wayland')
+# dlx-gui links libxcb, libxkbcommon and libxkbcommon-x11 (gpui's windowing and keyboard), so they
+# are real dependencies of the package, not optdepends. A Vulkan or GL driver is only dlopen()ed at
+# runtime, which is why that one stays optional.
+depends=('glibc' 'gcc-libs' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'fontconfig' 'freetype2')
+optdepends=('vulkan-icd-loader: GPU driver for the dlx-gui window')
 makedepends=('cargo' 'rust' 'git')
 provides=("$pkgname=$pkgver")
 # !lto: makepkg's `lto` option adds `-flto=auto` to CFLAGS/LDFLAGS, and `ring` (the TLS backend)
