@@ -14,4 +14,4 @@ path = "src/main.rs"
 dlx-core = { workspace = true }
 tokio = { workspace = true }
 clap = { version = "4", features = ["derive", "wrap_help"] }
-indicatif = "0.17"
+indicatif = "0.18"
