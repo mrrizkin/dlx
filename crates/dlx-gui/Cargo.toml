@@ -12,5 +12,5 @@ path = "src/main.rs"
 [dependencies]
 dlx-core = { workspace = true }
 tokio = { workspace = true }
-gpui = "0.2"
-clap = { version = "4", features = ["derive"] }
+gpui = "0.2.2"
+clap = { version = "4.6.10", features = ["derive"] }

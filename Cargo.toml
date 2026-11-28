@@ -12,16 +12,16 @@ repository = "https://github.com/mrrizkin/dlx"
 
 [workspace.dependencies]
 dlx-core = { path = "crates/dlx-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-webpki-roots = "0.26"
-httparse = "1"
-url = "2"
-thiserror = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-libc = "0.2"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal", "fs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "0.26.11"
+httparse = "1.10.1"
+url = "2.5.9"
+thiserror = "2.0.21"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+libc = "0.2.191"
 socket2 = "0.5"
 
 [profile.release]

@@ -15,4 +15,4 @@ dlx-core = { workspace = true }
 tokio = { workspace = true }
 ratatui = "0.29"
 crossterm = "0.28"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4.6.10", features = ["derive"] }
