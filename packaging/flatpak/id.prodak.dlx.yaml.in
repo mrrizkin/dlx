@@ -24,6 +24,12 @@ modules:
       append-path: /usr/lib/sdk/rust-stable/bin
       env:
         CARGO_HOME: /run/build/dlx/cargo
+      # flatpak-builder suspends the network during builds unless told otherwise, and cargo has to
+      # fetch the crates. `--share=network` is a build-arg of `flatpak build`, so it works on
+      # flatpak-builder 1.4 (which has no --share-network command line flag) and on newer ones.
+      # A Flathub submission replaces this with vendored sources and no network at all.
+      build-args:
+        - --share=network
     build-commands:
       - cargo build --release --locked --workspace
       # The same layout as every other package here: binaries, man pages, desktop file, metainfo.

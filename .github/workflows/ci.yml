@@ -76,13 +76,13 @@ jobs:
     runs-on: ubuntu-24.04
     container: fedora:latest
     steps:
+      - uses: actions/checkout@v4
       - name: toolchain
         run: dnf install -y dnf-plugins-core rpm-build git tar
       - name: the spec's own BuildRequires
         # installs straight from the spec, so an incomplete BuildRequires list fails here rather
         # than on a user's machine
         run: dnf builddep -y packaging/rpm/dlx.spec
-      - uses: actions/checkout@v4
       - name: build
         run: ./packaging/rpm/build.sh
       - name: inspect the package

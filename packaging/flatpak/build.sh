@@ -46,13 +46,9 @@ sed -e "s,@VERSION@,$ver,g" \
 	-e "s,@SOURCE@,file://$tarball,g" \
 	"$here/id.prodak.dlx.yaml.in" > "$manifest"
 
-# --share-network: cargo has to fetch crates; a Flathub build has them vendored in the archive.
-# The flag only exists in flatpak-builder >= 1.5 (older versions allow network by default), so it
-# is probed instead of passed unconditionally -- Ubuntu 24.04 ships 1.4.4 and rejects it.
+# Network during the build comes from `build-args: --share=network` in the manifest, not from a
+# command line flag: flatpak-builder 1.4 (Ubuntu 24.04) has no --share-network.
 args="--force-clean --disable-rofiles-fuse"
-if flatpak-builder --help 2>&1 | grep -q -- --share-network; then
-	args="$args --share-network"
-fi
 if [ "${1:-}" = "--install" ]; then
 	args="$args --user --install"
 fi
