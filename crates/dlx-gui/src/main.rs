@@ -20,7 +20,9 @@ const BAR_W: f32 = 880.0;
 #[derive(Parser, Debug, Clone)]
 #[command(name = "dlx-gui", version, about = "GPUI front end for the dlx download engine")]
 struct Cli {
-    url: String,
+    /// Optional so that launching from the desktop entry (which passes no URL) opens a window that
+    /// says so, instead of exiting before anything is drawn.
+    url: Option<String>,
     #[arg(short, long)]
     output: Option<PathBuf>,
     #[arg(short = 'x', long, default_value_t = 4)]
@@ -29,6 +31,18 @@ struct Cli {
     max_connections: usize,
     #[arg(long, default_value_t = 2)]
     hedge: usize,
+    /// Extra request header, repeatable, e.g. -H 'Authorization: Bearer t'
+    #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
+    header: Vec<String>,
+    /// HTTP proxy: http://[user:pass@]host:port (default: $https_proxy / $http_proxy)
+    #[arg(long, value_name = "URL")]
+    proxy: Option<String>,
+    /// Start over instead of resuming from the sidecar
+    #[arg(long)]
+    no_resume: bool,
+    /// Attempts per segment before giving up on it
+    #[arg(long, default_value_t = 12)]
+    retries: u32,
 }
 
 /// The runtime plus the control handle; replaced as a whole when the download is restarted.
@@ -45,33 +59,65 @@ fn spawn_engine(cli: &Cli, connections: usize, max_connections: usize) -> Engine
         .build()
         .expect("tokio runtime");
 
+    let url = cli.url.clone().unwrap_or_default();
     let opts = Options {
-        url: cli.url.clone(),
+        url: url.clone(),
         output: cli.output.clone(),
         connections: connections.max(1),
         max_connections: max_connections.max(connections).max(1),
         adaptive: true,
         hedges: cli.hedge,
         rcvbuf: None,
-        resume: true,
+        resume: !cli.no_resume,
         read_timeout: Duration::from_secs(20),
         sync_every: 256 << 20,
         user_agent: None,
-        headers: Vec::new(),
+        headers: cli
+            .header
+            .iter()
+            .filter_map(|h| h.split_once(':'))
+            .map(|(n, v)| (n.trim().to_string(), v.trim().to_string()))
+            .collect(),
         min_split: 1 << 20,
         hedge_min_remaining: 4 << 20,
         hedge_max_bytes: 4 << 20,
         keep_alive: true,
         fan_out: false,
         force: true,
-        retries: 12,
-        proxy: std::env::var("https_proxy").or_else(|_| std::env::var("http_proxy")).ok(),
+        retries: cli.retries.max(1),
+        proxy: cli.proxy.clone().or_else(|| {
+            ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        }),
     };
 
     let dl = {
         let _guard = rt.enter();
         start(opts)
     };
+    if url.trim().is_empty() {
+        // Nothing to download: stop the engine immediately and show why, rather than leaving the
+        // window on "probing" forever (the probe never runs without a URL).
+        dl.handle.pause();
+        let snap = Arc::new(Snapshot {
+            state: State::Failed("no URL: run dlx-gui <URL>, or use dlx / dlx-tui in a terminal".into()),
+            url: String::new(),
+            file: String::new(),
+            total: None,
+            written: 0,
+            speed: 0.0,
+            eta: None,
+            active: 0,
+            target: 0,
+            alive: 0,
+            hedges_active: 0,
+            retries: 0,
+            attempts: 0,
+            segments: Vec::new(),
+        });
+        return Engine { current: Arc::new(Mutex::new(snap)), handle: dl.handle, _rt: rt };
+    }
     let current = Arc::new(Mutex::new(dl.progress.borrow().clone()));
     let mirror = current.clone();
     let mut rx = dl.progress.clone();
@@ -250,7 +296,7 @@ impl Render for DlxApp {
                         "hedged".to_string()
                     } else if seg.done >= len {
                         "done".to_string()
-                    } else if seg.rate > 0.0 {
+                    } else if seg.busy {
                         "reading".to_string()
                     } else {
                         "idle".to_string()
@@ -281,7 +327,7 @@ impl Render for DlxApp {
                             .text_color(rgb(0xffffff))
                             .child("dlx"),
                     )
-                    .child(div().text_lg().child(s.file.clone().if_empty(&self.cli.url)))
+                    .child(div().text_lg().child(s.file.clone().if_empty(self.cli.url.as_deref().unwrap_or(""))))
                     .child(
                         div()
                             .px_2()

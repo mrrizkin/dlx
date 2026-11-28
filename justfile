@@ -33,3 +33,46 @@ cpubench:
 # Per-request cost with a fresh connection versus a reused one.
 handshake url count="24":
     cargo run --release -p dlx-core --example handshake -- {{url}} {{count}}
+
+# ---------------------------------------------------------------------------------------------
+# packaging
+# ---------------------------------------------------------------------------------------------
+
+# Everything the package formats need in one place: dist/<ver>.tar.gz and a staged tree.
+source-tarball:
+    @ver=$$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml | head -1); \
+    mkdir -p dist; \
+    tar --exclude=./target --exclude=./.git --exclude=./dist --exclude=./build \
+        --exclude=./packaging/arch/src --exclude=./packaging/arch/pkg \
+        --exclude='*.pkg.tar.*' --exclude='*.AppImage' --exclude='*.deb' --exclude='*.rpm' \
+        --transform "s,^\./,dlx-$$ver/," -czf dist/dlx-$$ver.tar.gz -C . .; \
+    echo dist/dlx-$$ver.tar.gz
+
+# Arch: makepkg + "pacman -U dist/*.pkg.tar.zst".
+arch: build
+    ./packaging/arch/build-local.sh
+
+# Debian/Ubuntu: "apt install ./dist/*.deb".
+deb: build
+    ./packaging/debian/build.sh
+
+# Fedora: rpmbuild, then "dnf install dist/*.rpm".
+rpm: build
+    ./packaging/rpm/build.sh
+
+# Single-file AppImage.
+appimage: build
+    ./packaging/appimage/build.sh
+
+# Flatpak (needs flatpak-builder and the 24.08 runtime + Rust SDK extension).
+flatpak: build
+    ./packaging/flatpak/build.sh
+
+# All of them, in the order the tools are most likely to be present.
+packages: arch deb appimage
+    @echo "built:"
+    @ls -1 dist/ 2>/dev/null
+
+# Install the built tree into a DESTDIR, e.g. "just stage /tmp/root".
+stage destdir:
+    ./packaging/stage.sh {{destdir}}

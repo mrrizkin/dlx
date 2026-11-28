@@ -75,6 +75,8 @@ pub struct SegView {
     pub done: u64,
     pub rate: f64,
     pub hedged: bool,
+    /// A connection is reading this span right now.
+    pub busy: bool,
 }
 
 /// Everything a UI needs, published ~5x per second.
@@ -1223,7 +1225,7 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 
 fn seg_views(sh: &Shared) -> Vec<SegView> {
     let guard = sh.segs.lock().unwrap();
-    let views = guard
+    let mut views: Vec<SegView> = guard
         .iter()
         .map(|s| SegView {
             id: s.id,
@@ -1233,9 +1235,17 @@ fn seg_views(sh: &Shared) -> Vec<SegView> {
             done: (s.frontier() - s.start).min(s.end() - s.start),
             rate: s.rate(),
             hedged: s.hedge_start().is_some(),
+            busy: s.busy.load(Ordering::Relaxed),
         })
         .collect();
     drop(guard);
+    // The views are created in split order, so raw ordering would show whatever was carved off
+    // first. The first screenful belongs to the work in progress: busy segments first, largest
+    // remaining first within each group. (Both UIs draw only the first N rows.)
+    views.sort_by(|a, b| {
+        let remaining = |v: &SegView| v.end.saturating_sub(v.start).saturating_sub(v.done);
+        b.busy.cmp(&a.busy).then_with(|| remaining(b).cmp(&remaining(a))).then(a.id.cmp(&b.id))
+    });
     views
 }
 

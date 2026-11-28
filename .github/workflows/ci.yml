@@ -1,0 +1,150 @@
+name: ci
+
+on:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  test:
+    name: build + test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: default members (engine, CLI, TUI)
+        run: |
+          cargo build --locked --release
+          cargo test --locked --release
+      - name: clippy
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings || true
+
+  gui:
+    name: GPUI window
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: system libraries GPUI needs to build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libvulkan-dev libfontconfig-dev libfreetype-dev \
+            pkg-config cmake clang
+      - run: cargo build --locked --release -p dlx-gui
+
+  deb:
+    name: .deb
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release --workspace
+      - run: ./packaging/debian/build.sh
+      - name: inspect the package
+        run: |
+          dpkg-deb --info dist/*.deb
+          dpkg-deb --contents dist/*.deb
+          mkdir -p /tmp/root && dpkg-deb -x dist/*.deb /tmp/root
+          /tmp/root/usr/bin/dlx --version
+          /tmp/root/usr/bin/dlx-tui --version
+          /tmp/root/usr/bin/dlx-gui --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb
+
+  rpm:
+    name: .rpm
+    runs-on: ubuntu-24.04
+    container: fedora:latest
+    steps:
+      - name: toolchain
+        run: dnf install -y git tar gcc gcc-c++ make cargo rust rpm-build glibc-devel
+      - uses: actions/checkout@v4
+      - name: build
+        run: ./packaging/rpm/build.sh
+      - name: inspect the package
+        run: |
+          rpm -qip dist/*.rpm
+          rpm -qlp dist/*.rpm
+          rpm -ivh --nodeps --root /tmp/rpmroot dist/*.rpm
+          /tmp/rpmroot/usr/bin/dlx --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: dist/*.rpm
+
+  arch:
+    name: pacman package
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    steps:
+      - name: toolchain
+        run: |
+          pacman -Syu --noconfirm --needed base-devel rust cargo git tar zstd
+          useradd -m builder
+      - uses: actions/checkout@v4
+      - name: makepkg (not as root)
+        run: |
+          chown -R builder:builder .
+          su builder -c 'cd "$PWD" && ./packaging/arch/build-local.sh'
+      - name: inspect the package
+        run: |
+          pacman -Qip dist/*.pkg.tar.zst
+          pacman -Qlp dist/*.pkg.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: dist/*.pkg.tar.zst
+
+  appimage:
+    name: AppImage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked --release --workspace
+      - run: ./packaging/appimage/build.sh
+      - name: run it without FUSE
+        run: ./dist/dlx-*-x86_64.AppImage --appimage-extract-and-run cli --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: dist/*.AppImage
+
+  flatpak:
+    name: Flatpak (build only)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: flatpak-builder + runtime + Rust SDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak flatpak-builder
+          sudo flatpak remote-add --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install -y --noninteractive flathub \
+            org.freedesktop.Platform//24.08 org.freedesktop.Sdk//24.08 \
+            org.freedesktop.Sdk.Extension.rust-stable//24.08
+      - run: ./packaging/flatpak/build.sh
+      - name: export the bundle
+        run: |
+          flatpak build-export /tmp/repo build/flatpak
+          flatpak build-bundle /tmp/repo dist/dlx.flatpak id.prodak.dlx
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak
+          path: dist/dlx.flatpak

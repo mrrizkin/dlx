@@ -1,0 +1,33 @@
+#!/bin/sh
+# AppImage entry point.
+#
+# A double click runs the window (the bundled .desktop says so); the other front ends are one word
+# away, because an AppImage with a GUI and no CLI would be a strange thing to ship:
+#
+#   ./dlx-0.1.0-x86_64.AppImage                     # the GPUI window
+#   ./dlx-0.1.0-x86_64.AppImage https://example/f   # the window, already downloading
+#   ./dlx-0.1.0-x86_64.AppImage cli https://example/f
+#   ./dlx-0.1.0-x86_64.AppImage tui https://example/f
+here=$(dirname "$(readlink -f "$0")")
+export PATH="$here/usr/bin:$PATH"
+export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Nothing is bundled for the GPU stack: Vulkan/GL drivers belong to the host, and shipping them is
+# how AppImages earn their reputation.
+export XDG_DATA_DIRS="$here/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+case "$1" in
+cli)
+	shift
+	exec "$here/usr/bin/dlx" "$@"
+	;;
+tui)
+	shift
+	exec "$here/usr/bin/dlx-tui" "$@"
+	;;
+gui)
+	shift
+	exec "$here/usr/bin/dlx-gui" "$@"
+	;;
+esac
+
+exec "$here/usr/bin/dlx-gui" "$@"

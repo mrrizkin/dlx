@@ -1,0 +1,59 @@
+.TH DLX-TUI 1 "2026-11-28" "dlx 0.1.0" "User Commands"
+.SH NAME
+dlx-tui \- full screen front end for the dlx downloader
+.SH SYNOPSIS
+.B dlx-tui
+.RI [ options ] " URL"
+.SH DESCRIPTION
+A terminal dashboard over the same engine as
+.BR dlx (1).
+It shows an overall gauge, the live connection counters, and one row per segment with its own
+progress and measured rate.
+.PP
+Options are a subset of
+.BR dlx (1);
+see that page for their meaning.
+.SH OPTIONS
+.TP
+.BI \-o ", " \-\-output " FILE"
+Output file.
+.TP
+.BI \-x ", " \-\-connections " N"
+Connections to start with (default 4).
+.TP
+.BI \-\-max\-connections " N"
+Ceiling for the adaptive controller (default 16).
+.TP
+.BI \-\-hedge " N"
+Maximum concurrent hedges (default 2).
+.TP
+.BI \-H ", " \-\-header " 'NAME: VALUE'"
+Extra request header, repeatable.
+.TP
+.BI \-\-proxy " URL"
+HTTP proxy, or
+.B $https_proxy
+/
+.B $http_proxy
+when absent.
+.TP
+.BI \-\-no\-resume
+Do not resume from an existing sidecar.
+.SH KEYS
+.TP
+.B p ", " space
+Pause (state is saved) or resume.
+.TP
+.B "+ / \-"
+Raise or lower the connection ceiling while the download runs.
+.TP
+.B q ", " ESC
+Quit, pausing first.
+.SH EXIT STATUS
+.B 0
+on completion,
+.B 130
+when paused, nonzero on failure.
+.SH SEE ALSO
+.BR dlx (1),
+.BR dlx-gui (1)

@@ -1,0 +1,36 @@
+# Flatpak manifest for dlx. Generated from id.prodak.dlx.yaml.in by build.sh, which fills in the
+# source location and its checksum so the file that is actually built can be reviewed as-is.
+app-id: id.prodak.dlx
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: dlx-gui
+finish-args:
+  # Downloading is the whole program.
+  - --share=network
+  # The window: Wayland with an X11 fallback, and the host's GPU driver for GPUI's renderer.
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Saved files go where the user says, which is usually $HOME/Downloads.
+  - --filesystem=home
+  - --talk-name=org.freedesktop.portal.Desktop
+modules:
+  - name: dlx
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/dlx/cargo
+    build-commands:
+      - cargo build --release --locked --workspace
+      # The same layout as every other package here: binaries, man pages, desktop file, metainfo.
+      - ./packaging/stage.sh /app
+    sources:
+      # build.sh writes a file:// URL for a local tarball; for Flathub this is the release URL,
+      # https://github.com/mrrizkin/dlx/archive/refs/tags/v@VERSION@.tar.gz
+      - type: archive
+        url: @SOURCE@
+        sha256: @SHA256@

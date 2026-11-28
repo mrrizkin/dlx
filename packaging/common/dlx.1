@@ -1,0 +1,211 @@
+.TH DLX 1 "2026-11-28" "dlx 0.1.0" "User Commands"
+.SH NAME
+dlx \- adaptive segmented HTTP downloader
+.SH SYNOPSIS
+.B dlx
+.RI [ options ] " URL"
+.br
+.B dlx bench
+.I URL
+.RI [ \-\-sweep " N,N,...]" " [ \-\-sample-mib " M ] [ \-\-keep ]
+.SH DESCRIPTION
+.B dlx
+splits a file into byte ranges and fetches them over several HTTP/1.1 connections,
+reusing each connection for further ranges. A supervisor loop adjusts the number of
+connections from measured throughput (additive increase, multiplicative decrease),
+splits the largest remaining span while there is a connection to spare, gives a slow
+segment's tail to a second request (hedging), and writes every range positionally
+through one writer thread with batched
+.BR pwritev (2).
+Downloads are resumable: a sidecar written only after
+.BR fsync (2)
+records what is on stable storage, and the final file appears by an atomic rename.
+.PP
+Ranges are requested one at a time per connection on purpose: HTTP/2 multiplexing shares
+a single congestion window, which is the opposite of what a segmented download wants.
+.PP
+With
+.B \-\-proxy
+the same requests travel through an HTTP proxy, using
+.B CONNECT
+for TLS targets and absolute-form requests for plain HTTP ones.
+.SH OPTIONS
+.TP
+.BI \-o ", " \-\-output " FILE"
+Write to
+.IR FILE .
+Default: the name suggested by the server (Content-Disposition, then the URL path) in the
+current directory.
+.TP
+.BI \-x ", " \-\-connections " N"
+Connections to start with (default 4).
+.TP
+.BI \-\-max\-connections " N"
+Upper bound the adaptive controller may grow to (default 16).
+.TP
+.B \-\-no\-adaptive
+Keep the connection count fixed.
+.TP
+.BI \-\-hedge " N"
+Maximum concurrent hedges, that is, duplicate requests for the tail of a slow segment
+(default 2; 0 disables).
+.TP
+.BI \-\-rcvbuf " SIZE"
+Request this
+.B SO_RCVBUF
+before
+.BR connect (2),
+so the window scale factor is negotiated with it. Accepts
+.IR K ", " M ", " G
+suffixes; the kernel clamps to
+.IR net.core.rmem_max .
+.TP
+.B \-\-no\-resume
+Ignore an existing sidecar and start over.
+.TP
+.BI \-H ", " \-\-header " 'NAME: VALUE'"
+Extra request header, repeatable (authorization, cookies, referer).
+.B Host,
+.B Range,
+.B Connection,
+.B Content-Length
+and
+.B Accept-Encoding
+are owned by the client and are ignored here.
+.TP
+.B \-\-no\-keep\-alive
+Open a fresh connection for every segment instead of carrying requests on the existing
+one. Useful only for comparison.
+.TP
+.B \-\-fan\-out
+Spread segments over the host's distinct addresses that accept a TCP connection, so a
+CDN's per-connection cap is paid per edge rather than once. Ignored when a proxy is set.
+.TP
+.B \-\-force
+Overwrite an existing output file. Without it an existing file is an error; a paused
+download still resumes, because it resumes into its own
+.I .dlx.part
+file.
+.TP
+.BI \-\-retries " N"
+Attempts a single segment gets before it is given up on (default 12). Each retry backs off
+further, and a
+.B Retry-After
+header wins over the computed delay.
+.TP
+.BI \-\-read\-timeout " SECS"
+Timeout for a single read from the network (default 20).
+.TP
+.BI \-\-sync\-every " SIZE"
+Bytes between
+.B fsync
+calls on the output file (default 256M, minimum 1M).
+.TP
+.BI \-\-proxy " URL"
+Send every connection through an HTTP proxy:
+.IR http://[user:pass@]host:port .
+Credentials become
+.BR "Proxy-Authorization: Basic" .
+When the flag is absent
+.B https_proxy
+,
+.B HTTPS_PROXY
+,
+.B http_proxy
+and
+.B HTTP_PROXY
+are consulted, in that order.
+.TP
+.B \-q ", " \-\-quiet
+Print only the final report.
+.TP
+.B \-h ", " \-\-help
+Print help.
+.TP
+.B \-V ", " \-\-version
+Print version.
+.SH SUBCOMMANDS
+.TP
+.B "\fBbench\fP \fIURL\fP [\-\-sweep N,N,...] [\-\-sample-mib M] [\-\-keep]"
+Download the same URL at several connection counts and print a table of throughput, with
+the peak number of connections and the speed-up against one connection. The sweep defaults
+to
+.BR 1,2,4,8,16 ;
+each count stops early after
+.I M
+MiB (default 64). This is the only reliable way to know whether parallelism helps on a
+given host: if the curve is flat from one connection, the bottleneck is not
+per-connection.
+.SH KEYS
+.B dlx-tui
+accepts
+.B p
+or
+.B space
+to pause and resume,
+.B +
+and
+.B -
+to change the connection ceiling while running, and
+.B q
+or
+.B ESC
+to quit, which pauses and saves first.
+.SH ENVIRONMENT
+.TP
+.B DLX_TRACE
+When set, print connection and scheduler diagnostics to standard error. Read once at
+startup.
+.TP
+.B https_proxy ", " HTTPS_PROXY ", " http_proxy ", " HTTP_PROXY
+Proxy URL used when
+.B \-\-proxy
+is not given.
+.SH FILES
+.TP
+.I FILE.dlx.part
+The file being written. Only a complete download is renamed to
+.IR FILE .
+.TP
+.I FILE.dlx.json
+The resume sidecar: size, validators and the spans that are on stable storage. Written
+after
+.BR fsync (2),
+every 5 seconds and on pause.
+.SH EXIT STATUS
+.TP
+.B 0
+Download completed.
+.TP
+.B 130
+Paused by signal (SIGINT); run the same command again to resume.
+.TP
+.B 1
+Download failed.
+.TP
+.B 2
+Usage error.
+.SH EXAMPLES
+.PP
+dlx https://cdn.example.org/image.iso
+dlx -x 8 --rcvbuf 8M -o /var/tmp/image.iso https://cdn.example.org/image.iso
+dlx -H 'Authorization: Bearer t0ken' https://example.org/private.bin
+dlx --proxy http://user:pass@proxy.local:3128 https://example.org/file.tar.zst
+dlx bench https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.tar.xz
+.fi
+.SH SEE ALSO
+.BR curl (1),
+.BR wget (1)
+.PP
+The reasoning behind each design decision, and the measurements behind them, are in
+.I docs/design.md
+and
+.I docs/audit.md
+in the source tree.
+.SH BUGS
+Chunked transfer encoding (a response without
+.B Content-Length
+that is framed with chunk headers) is refused rather than decoded, since every range
+request should carry a length.
+.PP
+Only HTTP and HTTPS are supported.

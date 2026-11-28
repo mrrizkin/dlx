@@ -1,0 +1,51 @@
+# Maintainer: mrrizkin <https://github.com/mrrizkin>
+#
+# Build the package from this checkout:
+#     packaging/arch/build-local.sh          # no network, tarball from the working tree
+# or, once the tag is published, straight from the release tarball:
+#     makepkg -f
+#
+# `pacman -U dlx-0.1.0-1-x86_64.pkg.tar.zst` installs it.
+pkgname=dlx
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Adaptive segmented HTTP downloader with a CLI, a TUI, and a GPUI window'
+arch=('x86_64' 'aarch64')
+url='https://github.com/mrrizkin/dlx'
+license=('MIT')
+# Rust links these; the GUI additionally needs the X11/xkb and a Vulkan or GL driver at runtime,
+# which are already pulled in by any desktop, so they are optional rather than dependencies.
+depends=('glibc' 'gcc-libs')
+optdepends=('vulkan-icd-loader: GPU driver for the dlx-gui window'
+            'libxkbcommon: dlx-gui on X11'
+            'wayland: dlx-gui on Wayland')
+makedepends=('cargo' 'rust' 'git')
+provides=("$pkgname=$pkgver")
+# !lto: makepkg's `lto` option adds `-flto=auto` to CFLAGS/LDFLAGS, and `ring` (the TLS backend)
+# compiles C and assembly with them. GCC's LTO bitcode is not readable by rust-lld, so the objects
+# are dropped at link time and `ring_core_*` symbols go undefined. Rust's own thin LTO is set in
+# Cargo.toml, which is where it belongs.
+options=(!lto)
+conflicts=()
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+	cd "$pkgname-$pkgver"
+	export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-stable}
+	# --locked: the Cargo.lock in the tarball is the one this release was tested with.
+	cargo build --release --locked --workspace
+}
+
+check() {
+	cd "$pkgname-$pkgver"
+	cargo test --release --locked --workspace \
+		--exclude dlx-gui --exclude dlx-tui --exclude dlx-cli
+}
+
+package() {
+	cd "$pkgname-$pkgver"
+	./packaging/stage.sh "$pkgdir"
+	# Arch convention: the licence lives under /usr/share/licenses, not /usr/share/doc.
+	install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

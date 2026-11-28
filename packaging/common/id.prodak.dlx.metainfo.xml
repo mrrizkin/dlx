@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>id.prodak.dlx</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>dlx</name>
+  <summary>Adaptive segmented downloader</summary>
+  <developer id="id.prodak">
+    <name>mrrizkin</name>
+  </developer>
+  <launchable type="desktop-id">id.prodak.dlx.desktop</launchable>
+  <url type="homepage">https://github.com/mrrizkin/dlx</url>
+  <url type="bugtracker">https://github.com/mrrizkin/dlx/issues</url>
+  <description>
+    <p>
+      dlx splits a file into byte ranges and fetches them over several HTTP/1.1 connections,
+      reusing each connection for further ranges. The number of connections follows measured
+      throughput instead of a fixed setting, the largest remaining span is split whenever a
+      connection is free, and a slow segment's tail is fetched by a second request.
+    </p>
+    <p>
+      Downloads resume from a sidecar that only records bytes already flushed to stable storage,
+      and the finished file appears by an atomic rename, so an interrupted download never leaves a
+      file that looks complete.
+    </p>
+    <p>
+      The same engine ships as a command line tool, a terminal dashboard and this window.
+    </p>
+  </description>
+  <categories>
+    <category>Network</category>
+    <category>FileTransfer</category>
+  </categories>
+  <keywords>
+    <keyword>download</keyword>
+    <keyword>http</keyword>
+    <keyword>segmented</keyword>
+    <keyword>resume</keyword>
+  </keywords>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The main window while a download runs</caption>
+      <image>https://github.com/mrrizkin/dlx/raw/main/docs/screenshot.png</image>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.1.0" date="2026-11-28"/>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

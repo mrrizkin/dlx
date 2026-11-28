@@ -57,6 +57,30 @@ tuning beats it on one connection. Whether *your* host behaves like this is meas
 (`dlx bench`); if the curve is flat from 1 connection, the bottleneck is not per-connection and no
 downloader will help.
 
+## Install
+
+```bash
+# Arch
+just arch && sudo pacman -U dist/dlx-*.pkg.tar.zst
+
+# Debian / Ubuntu
+just deb  && sudo apt install ./dist/dlx_*.deb
+
+# Fedora / RHEL (needs rpm-build)
+just rpm  && sudo dnf install dist/dlx-*.rpm
+
+# Flatpak (needs flatpak-builder and the 24.08 runtime + Rust SDK extension)
+just flatpak && flatpak install --user dist/dlx.flatpak
+
+# AppImage: one file, no install step
+just appimage && ./dist/dlx-*-x86_64.AppImage
+```
+
+Every format installs the same three binaries (`dlx`, `dlx-tui`, `dlx-gui`), the man pages, the
+desktop entry and the AppStream metadata; the layout is defined once in `packaging/stage.sh`. What
+was built and exercised on this machine, versus what CI builds, is spelled out in
+[`packaging/README.md`](packaging/README.md).
+
 ## Build
 
 ```bash

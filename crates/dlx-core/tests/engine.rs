@@ -167,7 +167,10 @@ fn handle(mut stream: TcpStream, data: &[u8], b: &Behaviour) {
         }
 
         let (first, last) = range.unwrap();
-        if (b.short && chunky && first >= total / 2) || first >= total {
+        // `short` models a server that advertises the full size but refuses to serve beyond the
+        // halfway mark -- whether the range starts there or merely reaches into it, so that the
+        // test does not depend on how many segments pre-splitting happened to create.
+        if (b.short && chunky && (first >= total / 2 || last >= total / 2)) || first >= total {
             return respond(&mut stream, 416, &[("Content-Range", format!("bytes */{total}"))], b"", None);
         }
         let last = last.min(total - 1);
@@ -523,10 +526,10 @@ async fn chunked_responses_are_refused_instead_of_written_raw() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unsatisfiable_range_fails_instead_of_spinning() {
-    // The server advertises a size it does not have, so every wide range past the halfway point
-    // gets a 416. A 416 must not be treated as "this segment is done": `remaining` stays > 0, the
-    // span is claimed again, and the download spins on one connection forever.
-    let data = payload(1 << 20);
+    // The server advertises the full size but refuses to serve past the halfway mark, so any range
+    // that reaches into the second half gets a 416. A 416 must not be treated as "this segment is
+    // done": `remaining` stays > 0, the span is claimed again, and the download spins forever.
+    let data = payload(4 << 20);
     let server = serve(data, Behaviour { short: true, ..Default::default() });
     let out = temp_out("short");
     let started = std::time::Instant::now();

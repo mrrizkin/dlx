@@ -33,6 +33,26 @@ struct Cli {
     max_connections: usize,
     #[arg(long, default_value_t = 2)]
     hedge: usize,
+    /// Extra request header, repeatable, e.g. -H 'Authorization: Bearer t'
+    #[arg(short = 'H', long = "header", value_name = "NAME: VALUE")]
+    header: Vec<String>,
+    /// HTTP proxy: http://[user:pass@]host:port (default: $https_proxy / $http_proxy)
+    #[arg(long, value_name = "URL")]
+    proxy: Option<String>,
+    /// Start over instead of resuming from the sidecar
+    #[arg(long)]
+    no_resume: bool,
+    /// Attempts per segment before giving up on it
+    #[arg(long, default_value_t = 12)]
+    retries: u32,
+}
+
+/// `-H 'Name: value'` -> (name, value), the same rule the CLI uses.
+fn parse_headers(raw: &[String]) -> Vec<(String, String)> {
+    raw.iter()
+        .filter_map(|item| item.split_once(':'))
+        .map(|(name, value)| (name.trim().to_string(), value.trim().to_string()))
+        .collect()
 }
 
 fn options(cli: &Cli) -> Options {
@@ -44,19 +64,23 @@ fn options(cli: &Cli) -> Options {
         adaptive: true,
         hedges: cli.hedge,
         rcvbuf: None,
-        resume: true,
+        resume: !cli.no_resume,
         read_timeout: Duration::from_secs(20),
         sync_every: 256 << 20,
         user_agent: None,
-        headers: Vec::new(),
+        headers: parse_headers(&cli.header),
         min_split: 1 << 20,
         hedge_min_remaining: 4 << 20,
         hedge_max_bytes: 4 << 20,
         keep_alive: true,
         fan_out: false,
         force: true,
-        retries: 12,
-        proxy: std::env::var("https_proxy").or_else(|_| std::env::var("http_proxy")).ok(),
+        retries: cli.retries.max(1),
+        proxy: cli.proxy.clone().or_else(|| {
+            ["https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        }),
     }
 }
 
@@ -133,7 +157,7 @@ fn seg_rows(segs: &[SegView]) -> Vec<Row<'static>> {
                 Span::styled("hedged", Style::default().fg(Color::Magenta))
             } else if s.done >= len {
                 Span::styled("done", Style::default().fg(Color::Green))
-            } else if s.rate > 0.0 {
+            } else if s.busy {
                 Span::styled("reading", Style::default().fg(Color::Cyan))
             } else {
                 Span::styled("idle", Style::default().fg(Color::DarkGray))

@@ -1,0 +1,27 @@
+.TH DLX-GUI 1 "2026-11-28" "dlx 0.1.0" "User Commands"
+.SH NAME
+dlx-gui \- native window (GPUI) front end for the dlx downloader
+.SH SYNOPSIS
+.B dlx-gui
+.RI [ options ] " URL"
+.SH DESCRIPTION
+The same engine as
+.BR dlx (1)
+in a native window: progress, per-segment bars, speed, ETA, and buttons to pause, resume and
+change the connection ceiling. The engine runs on its own Tokio runtime and the view polls a
+snapshot, so rendering never holds a lock the engine needs.
+.PP
+Requires a Wayland or X11 display and a working Vulkan or OpenGL driver.
+.SH OPTIONS
+The options are the same as
+.BR dlx-tui (1):
+.BR \-o ,
+.BR \-x ,
+.BR \-\-max\-connections ,
+.BR \-\-hedge ,
+.BR \-H ,
+.BR \-\-proxy ,
+.BR \-\-no\-resume .
+.SH SEE ALSO
+.BR dlx (1),
+.BR dlx-tui (1)

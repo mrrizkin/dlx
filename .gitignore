@@ -1,3 +1,12 @@
 /target
 *.dlx.part
 *.dlx.json
+
+# Packaging output and scratch directories.
+/dist
+/build
+/.cache
+/packaging/arch/src
+/packaging/arch/pkg
+/packaging/arch/*.tar.gz
+*.pkg.tar.*

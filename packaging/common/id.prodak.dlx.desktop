@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=dlx
+GenericName=Download Manager
+Comment=Adaptive segmented downloader
+Exec=dlx-gui %U
+Icon=id.prodak.dlx
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=download;http;segmented;resume;
+StartupNotify=true
+StartupWMClass=dlx-gui
