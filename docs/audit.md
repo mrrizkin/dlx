@@ -118,7 +118,23 @@ The engine hardcoded 12 attempts. The field was a lie; either wire it or delete 
 (`--retries`, default 12 = the old hardcoded value), so the behaviour is unchanged and the knob is
 real.
 
-### 10. Small lies and dead weight
+### 10. Two framing holes found while asking "is anything left?"
+
+Neither was a performance issue; both were correctness issues on the error path, which is where an
+audit usually finds the real bugs.
+
+* **`Transfer-Encoding: chunked` was written to disk verbatim.** Nothing decoded the chunk framing,
+  so a server that ignored `Accept-Encoding: identity` and our `Range` header would produce a file
+  containing `16\r\nchunk framing!!!\r\n0\r\n\r\n` — silently, with the download reported as
+  successful. It is now refused with a clear error. Decoding it properly is a feature, not a fix;
+  refusing is the honest minimum.
+* **A `416` was treated as "segment finished".** `remaining` stayed above zero, so the span was
+  claimed again immediately, answered `416` again, and the worker spun on one connection forever —
+  no progress, no error, no timeout. Reproduced by a test server that advertises a size it does not
+  have: before the fix the test was still spinning after 60 s. A `416` means our view of the file is
+  wrong (it changed, or the sidecar is stale), so it now fails the download with that message.
+
+### 11. Small lies and dead weight
 
 * `probe::drain` was public API that nothing called (and could not be called: the probe's response is
   dropped with its connection).

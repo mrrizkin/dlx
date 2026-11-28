@@ -981,7 +981,13 @@ async fn stream_segment(
     sh.stats.note_status(resp.status);
 
     if resp.status == 416 {
-        return Outcome::Done;
+        // Not "done": `remaining` is still > 0, so the span would be claimed again and the same 416
+        // answered again - a spin on one connection with no progress and no error. A 416 here means
+        // our idea of the file (or of what is already on disk) is wrong, not that we are finished.
+        return Outcome::Failed(format!(
+            "server answered 416 for bytes {from}-{}: the file changed or the resume state is stale",
+            end.saturating_sub(1)
+        ));
     }
     if matches!(resp.status, 429 | 503) {
         // A rate limit is a signal about the *connection count*, not about this segment: back off

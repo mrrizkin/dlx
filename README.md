@@ -159,7 +159,7 @@ IOCP/Registered-I/O backend instead of `pwritev`. Being Linux-only is deliberate
 ## Tests
 
 ```bash
-cargo test                       # 10 unit + 14 end-to-end + 3 reuse + 4 proxy tests
+cargo test                       # 10 unit + 16 end-to-end + 3 reuse + 4 proxy tests
 cargo test -p dlx-core --test engine   # the end-to-end set alone
 cargo test -p dlx-core --test keepalive # reuse, and what a lying server does to it
 cargo test -p dlx-core --test proxy    # absolute-form, CONNECT + credentials, 407
@@ -171,19 +171,22 @@ The end-to-end suite runs a real local HTTP server thread and drives the real en
 ranged download byte-exactness, single connection, server without range support, `429` retry,
 dropped connection mid-segment, redirect, forwarded `Authorization`, pinned-address fan-out path,
 overwrite protection, pause-then-resume, hedging of a lone slow segment, transient-drop retry,
-and fast fail on a permanent 404. The proxy suite runs a real forwarding proxy: a plain-HTTP download
-through it (checking the requests arrive in absolute form), a `CONNECT` with credentials, and a `407`.
+and fast fail on a permanent 404. Also two framing guards: a `Transfer-Encoding: chunked` response is
+refused instead of being written to disk with its chunk headers in it, and a `416` fails the download
+instead of re-claiming the same span forever. The proxy suite runs a real forwarding proxy: a
+plain-HTTP download through it (checking the requests arrive in absolute form), a `CONNECT` with
+credentials, and a `407`.
 
 ## Status
 
 Working: HTTP/1.1 ranged downloads, resume, connection reuse, buffer recycling, AIMD with
 rate-limit backoff, hedging (by rate, not by tail size), endgame fine splitting, failed-span retry
 priority with backoff, fan-out, extra headers, HTTP proxy (`CONNECT` and absolute-form), pause/resume,
-CLI/TUI/GUI, benchmark sweep, 31 tests.
+CLI/TUI/GUI, benchmark sweep, 33 tests.
 
 Not yet: `io_uring` write path (batched `pwritev` is within a few percent at gigabit speed, and the
 measurement in [`docs/audit.md`](docs/audit.md) says the remaining cost is the kernel's two copies,
-not our syscalls), `kTLS` + `splice`, HLS/DASH, browser integration, checksum verification,
-multi-file queue.
+not our syscalls), `kTLS` + `splice`, HLS/DASH, chunked-transfer decoding (refused today, not
+decoded), browser integration, checksum verification, multi-file queue.
 
 Only download what you are allowed to download.

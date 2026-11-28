@@ -326,17 +326,22 @@ impl Conn {
         }
 
         let chunked = headers.get("transfer-encoding").map(|v| v.contains("chunked")).unwrap_or(false);
-        let remaining = if chunked {
-            None
-        } else {
-            headers.get("content-length").and_then(|v| v.parse::<u64>().ok())
-        };
+        // We ask for `Accept-Encoding: identity` and a byte range, so this should never happen; when
+        // it does, the body is framed by chunk headers we do not decode. Refusing is the only safe
+        // answer: writing the framed body to disk would corrupt the file without telling anyone, and
+        // that is worse than failing.
+        if chunked {
+            return Err(Error::Protocol(
+                "server used Transfer-Encoding: chunked, which this downloader cannot frame".into(),
+            ));
+        }
+        let remaining = headers.get("content-length").and_then(|v| v.parse::<u64>().ok());
         let closed = headers
             .get("connection")
             .map(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
             .unwrap_or(false);
-        // A 204/304 style response without Content-Length cannot be framed; nor can chunked.
-        let reusable = !chunked && !closed && cfg.keep_alive && remaining.is_some();
+        // A 204/304 style response without Content-Length cannot be framed either.
+        let reusable = !closed && cfg.keep_alive && remaining.is_some();
 
         Ok(Response {
             status,

@@ -38,6 +38,10 @@ struct Behaviour {
     gone: bool,
     /// Keep the connection open for further requests instead of answering `Connection: close`.
     keep_alive: bool,
+    /// Lie about the size: the file is really half as long, and wide ranges past that get a 416.
+    short: bool,
+    /// Answer with `Transfer-Encoding: chunked` and no `Content-Length`.
+    chunked: bool,
     /// Accepted TCP connections, and requests read on them.
     connections: AtomicUsize,
     requests: AtomicUsize,
@@ -143,6 +147,12 @@ fn handle(mut stream: TcpStream, data: &[u8], b: &Behaviour) {
             return respond(&mut stream, 429, &[("Retry-After", "1".to_string())], b"", None);
         }
 
+        if b.chunked {
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n16\r\nchunk framing!!!\r\n0\r\n\r\n",
+            );
+            return;
+        }
         if b.ignore_range || range.is_none() {
             // A server that ignores ranges, or a plain GET.
             let hdrs = [
@@ -157,7 +167,7 @@ fn handle(mut stream: TcpStream, data: &[u8], b: &Behaviour) {
         }
 
         let (first, last) = range.unwrap();
-        if first >= total {
+        if (b.short && chunky && first >= total / 2) || first >= total {
             return respond(&mut stream, 416, &[("Content-Range", format!("bytes */{total}"))], b"", None);
         }
         let last = last.min(total - 1);
@@ -497,4 +507,35 @@ async fn missing_resource_is_an_error() {
     let (res, _) = run(options(server.url("/missing"), out, 1)).await;
     let err = res.expect_err("404 must fail the download");
     assert!(err.contains("404"), "unexpected error: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn chunked_responses_are_refused_instead_of_written_raw() {
+    // No Content-Length and `Transfer-Encoding: chunked` means the body is framed with chunk
+    // headers. Copying those bytes into the file would corrupt it *silently*, which is worse than
+    // refusing the download, so this must be an error and not a "successful" file.
+    let server = serve(payload(4096), Behaviour { chunked: true, ..Default::default() });
+    let out = temp_out("chunked");
+    let (res, _) = run(options(server.url("/file"), out, 1)).await;
+    let err = res.expect_err("a chunked response must be refused");
+    assert!(err.contains("chunked"), "unexpected error: {err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsatisfiable_range_fails_instead_of_spinning() {
+    // The server advertises a size it does not have, so every wide range past the halfway point
+    // gets a 416. A 416 must not be treated as "this segment is done": `remaining` stays > 0, the
+    // span is claimed again, and the download spins on one connection forever.
+    let data = payload(1 << 20);
+    let server = serve(data, Behaviour { short: true, ..Default::default() });
+    let out = temp_out("short");
+    let started = std::time::Instant::now();
+    let (res, _) = run(options(server.url("/file"), out, 2)).await;
+    let err = res.expect_err("an unsatisfiable range must fail the download");
+    assert!(err.contains("416") || err.contains("range"), "unexpected error: {err}");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "a 416 must not be retried forever, took {:?}",
+        started.elapsed()
+    );
 }
