@@ -66,7 +66,7 @@ jobs:
           /tmp/root/usr/bin/dlx --version
           /tmp/root/usr/bin/dlx-tui --version
           /tmp/root/usr/bin/dlx-gui --version
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: deb
           path: dist/*.deb
@@ -93,7 +93,7 @@ jobs:
           # it would hide the only check that matters (that the file list unpacks).
           rpm -ivh --nodeps --nosignature --root /tmp/rpmroot dist/*.rpm
           /tmp/rpmroot/usr/bin/dlx --version
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: rpm
           path: dist/*.rpm
@@ -117,7 +117,7 @@ jobs:
         run: |
           pacman -Qip dist/*.pkg.tar.zst
           pacman -Qlp dist/*.pkg.tar.zst
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: arch
           path: dist/*.pkg.tar.zst
@@ -140,7 +140,7 @@ jobs:
       - run: ./packaging/appimage/build.sh
       - name: run it without FUSE
         run: ./dist/dlx-*-x86_64.AppImage --appimage-extract-and-run cli --version
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: appimage
           path: dist/*.AppImage
@@ -165,7 +165,7 @@ jobs:
         run: |
           flatpak build-export /tmp/repo build/flatpak
           flatpak build-bundle /tmp/repo dist/dlx.flatpak id.prodak.dlx
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: flatpak
           path: dist/dlx.flatpak
