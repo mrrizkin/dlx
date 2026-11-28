@@ -3,7 +3,7 @@
 #
 # Every package format uses this script, so the file layout is defined exactly once:
 #
-#   stage.sh <destdir> [prefix]        # prefix defaults to /usr
+#   stage.sh <destdir> [prefix]        # prefix defaults to /usr; use / for Flatpak's /app/bin
 #
 # It expects `cargo build --release --workspace` to have run. Set DLX_SKIP_GUI=1 to leave the
 # GPUI window out (no display or Vulkan toolchain needed to *build*, but a tiny package).
@@ -11,7 +11,12 @@ set -eu
 
 dest=${1:?usage: stage.sh DESTDIR [PREFIX]}
 prefix=${2:-/usr}
-root=$dest$prefix
+# A prefix of "/" means "directly under destdir", which is what Flatpak wants (/app/bin, not
+# /app/usr/bin). Every other format uses the default /usr.
+case $prefix in
+	/) root=$dest ;;
+	*) root=$dest$prefix ;;
+esac
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/.." && pwd)
 bindir=$root/bin

@@ -89,7 +89,9 @@ jobs:
         run: |
           rpm -qip dist/*.rpm
           rpm -qlp dist/*.rpm
-          rpm -ivh --nodeps --root /tmp/rpmroot dist/*.rpm
+          # --nosignature: a locally built package has no signature, and refusing to test-install
+          # it would hide the only check that matters (that the file list unpacks).
+          rpm -ivh --nodeps --nosignature --root /tmp/rpmroot dist/*.rpm
           /tmp/rpmroot/usr/bin/dlx --version
       - uses: actions/upload-artifact@v4
         with:

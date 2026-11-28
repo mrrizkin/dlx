@@ -33,7 +33,8 @@ modules:
     build-commands:
       - cargo build --release --locked --workspace
       # The same layout as every other package here: binaries, man pages, desktop file, metainfo.
-      - ./packaging/stage.sh /app
+      # Prefix "/" on purpose: inside a Flatpak the app lives in /app/bin, /app/share, not /app/usr.
+      - ./packaging/stage.sh /app /
     sources:
       # build.sh writes a file:// URL for a local tarball; for Flathub this is the release URL,
       # https://github.com/mrrizkin/dlx/archive/refs/tags/v@VERSION@.tar.gz
