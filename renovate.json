@@ -4,10 +4,11 @@
     "config:best-practices",
     ":dependencyDashboard",
     ":maintainLockFilesWeekly",
-    ":semanticCommits"
+    ":semanticCommits",
+    "helpers:pinGitHubActionDigests"
   ],
   "timezone": "Asia/Jakarta",
-  "rangeStrategy": "bump",
+  "rangeStrategy": "update-lockfile",
   "ignorePaths": [
     "vendor/**",
     "dist/**",
@@ -57,6 +58,12 @@
       "description": "xattr is vendored as a one-line local patch for the Linux ENOATTR/ENODATA breakage; there is no upstream version to bump, and a Renovate PR would delete the patch.",
       "matchPackageNames": ["xattr"],
       "enabled": false
+    },
+    {
+      "description": "Runner image labels (ubuntu-24.04) are a deliberate migration, not routine upkeep: a new image may not have the toolchain yet.",
+      "matchDatasources": ["github-runners"],
+      "groupName": "CI runner images",
+      "dependencyDashboardApproval": true
     },
     {
       "description": "A pinned action digest is the one update with no source change at all, so it may merge itself once CI agrees.",
